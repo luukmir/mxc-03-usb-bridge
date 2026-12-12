@@ -69,6 +69,8 @@ void Controller::clearInternalState() {
   mode_ = SyncMode::Detecting;
   modeMirror_.store(static_cast<uint8_t>(mode_), std::memory_order_relaxed);
   driftExceedMs_ = 0U;
+  driftWindowMs_ = 0U;
+  driftWindowStartAbsErr_ = 0;
   phase_ = 0.0f;
   ratio_ = 1.0f;
   integrator_ = 0.0f;
@@ -84,6 +86,8 @@ void Controller::updateMode(uint32_t rxPkts, uint32_t fbAcks,
     if (fbAcks >= FbLockMinAcks) {
       mode_ = SyncMode::FeedbackLocked;
       driftExceedMs_ = 0U;
+      driftWindowMs_ = 0U;
+      driftWindowStartAbsErr_ = 0;
     } else if (rxPkts >= NoFbPollDetectPackets && fbAcks == 0U) {
       // Stage 1 detection: host never polled Feedback EP 0x81.
       mode_ = SyncMode::AsrcNoFbPoll;
@@ -94,20 +98,38 @@ void Controller::updateMode(uint32_t rxPkts, uint32_t fbAcks,
     break;
 
   case SyncMode::FeedbackLocked: {
-    // Stage 2 fallback: host polled Feedback EP, but ring buffer is still
-    // drifting persistently (host ignores the feedback rate value).
-    const bool driftExceeded =
-        (errFrames > DriftTriggerFrames) || (errFrames < -DriftTriggerFrames);
-    if (driftExceeded) {
-      ++driftExceedMs_;
-      if (driftExceedMs_ >= DriftTriggerMs) {
-        mode_ = SyncMode::AsrcFbIgnored;
-        phase_ = 0.0f;
-        ratio_ = 1.0f;
-        integrator_ = 0.0f;
+    // Stage 2 fallback: host polled Feedback EP, but ring buffer is drifting
+    // persistently and NOT converging back toward target despite Feedback trim.
+    const int32_t absErr = (errFrames >= 0) ? errFrames : -errFrames;
+    if (absErr > DriftTriggerFrames) {
+      if (driftWindowMs_ == 0U && driftExceedMs_ == 0U) {
+        driftWindowStartAbsErr_ = absErr;
       }
-    } else if (driftExceedMs_ > 0U) {
-      --driftExceedMs_;
+      ++driftWindowMs_;
+      if (driftWindowMs_ >= DriftWindowMs) {
+        // Compliant Feedback hosts pull back at ~25 frames / 100 ms; require
+        // non-convergence across 4 consecutive 100 ms windows before switching.
+        const bool isConverging =
+            (absErr + DriftRecoveryMarginFrames) < driftWindowStartAbsErr_;
+        driftWindowMs_ = 0U;
+        driftWindowStartAbsErr_ = absErr;
+
+        if (isConverging) {
+          driftExceedMs_ = 0U;
+        } else {
+          driftExceedMs_ += DriftWindowMs;
+          if (driftExceedMs_ >= DriftTriggerMs) {
+            mode_ = SyncMode::AsrcFbIgnored;
+            phase_ = 0.0f;
+            ratio_ = 1.0f;
+            integrator_ = 0.0f;
+          }
+        }
+      }
+    } else {
+      driftWindowMs_ = 0U;
+      driftWindowStartAbsErr_ = 0;
+      driftExceedMs_ = 0U;
     }
     break;
   }

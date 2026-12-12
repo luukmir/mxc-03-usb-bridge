@@ -160,8 +160,10 @@ private:
   // Auto-detection thresholds (1 block = 1 ms)
   static constexpr uint32_t NoFbPollDetectPackets{200U}; // ~200 ms without ACK
   static constexpr uint32_t FbLockMinAcks{4U};           // >=4 Feedback ACKs
-  static constexpr int32_t DriftTriggerFrames{128};      // +/-2.67 ms drift
-  static constexpr uint32_t DriftTriggerMs{200U};        // 200 ms sustained
+  static constexpr int32_t DriftTriggerFrames{224};      // +/-4.67 ms drift
+  static constexpr uint32_t DriftWindowMs{100U};         // 100 ms convergence window
+  static constexpr int32_t DriftRecoveryMarginFrames{8}; // >=8 frames/100ms = converging
+  static constexpr uint32_t DriftTriggerMs{400U};        // 400 ms non-converging drift
 
   // Critically damped PI gains (wn ~ 3.14 rad/s, zeta = 1.0 at 48 kHz / 1 ms).
   // Clamp widened to +/-1.5% (+/-15,000 ppm) to give ample headroom over
@@ -261,6 +263,8 @@ private:
   uint32_t lastResetSeq_{0U};
   SyncMode mode_{SyncMode::Detecting};
   uint32_t driftExceedMs_{0U};
+  uint32_t driftWindowMs_{0U};
+  int32_t driftWindowStartAbsErr_{0};
   float phase_{0.0f};
   float ratio_{1.0f};
   float integrator_{0.0f};

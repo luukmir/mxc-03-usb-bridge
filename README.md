@@ -20,7 +20,7 @@ STM32F411CEU6（Cortex-M4F @ 96 MHz）上で **UAC 1.0 Asynchronous（非同期�
    - Nintendo Switch や PS4 などのコンソール機は UAC 1.0 の Explicit Feedback EP (`0x81`) を一切ポーリングしないか、返した値を無視して固定 48 kHz（192 B/ms）で送り続けます。
    - 本機は **`AudioResampler`**（`audio_resampler.hpp/.cpp`）を搭載し、ホストの Feedback 挙動を 2 段階で自動判別します：
      - **PC / Apple（Feedback 対応）**: `EP 0x81 DataIn` が 4 回以上成立したら `FeedbackLocked` にロックし、**リサンプリングを通さないビットパーフェクト・バイパス** を維持します。
-     - **コンソール機（Feedback 非対応）**: 200 パケット受信しても `fbAckCnt == 0` なら `AsrcNoFbPoll`（Stage 1 検知）、あるいはポーリングしつつもバッファ偏差 `|err| > 128 frames` が 200 ms 継続したら `AsrcFbIgnored`（Stage 2 フォールバック）へ自動移行し、**臨界減衰 PI 制御 ＋ 4 点 3 次 Hermite (Catmull-Rom) スプライン補間によるソフトウェア ASRC** でクロック差（±1.5% / ±15,000 ppm 対応）をリアルタイム吸収します。
+     - **コンソール機（Feedback 非対応）**: 200 パケット受信しても `fbAckCnt == 0` なら `AsrcNoFbPoll`（Stage 1 検知）、あるいはポーリングしつつもバッファ偏差 `|err| > 224 frames` かつ 100 ms 毎の収束判定で戻ってこない状態が 400 ms 継続したら `AsrcFbIgnored`（Stage 2 フォールバック、OS バースト誤爆防止付き）へ自動移行し、**臨界減衰 PI 制御 ＋ 4 点 3 次 Hermite (Catmull-Rom) スプライン補間によるソフトウェア ASRC** でクロック差（±1.5% / ±15,000 ppm 対応）をリアルタイム吸収します。
    - Bypass 中も履歴リングを更新して中心タップを揃える設計により、モード切替時も 1 サンプルの重複・欠落がない **クリックレス遷移** を実現しています。さらに `AsrcNoFbPoll` 確定後は `EP 0x81` の再投入を停止し、無用な `IsoINIncomplete` アボートを根絶しています。
    - 通電したままコンソール機 ↔ iPhone / PC へケーブルを繋ぎ替えても、`SET_INTERFACE` / USB リセット時に即座に `Detecting` へ戻るため自動で適切な同期方式へ切り替わります。
 3. **I2S Slave TX 起動時のフレーム・ビットずれ防止（LinkSync ハンドシェイク）**
@@ -67,7 +67,7 @@ flowchart LR
 | **USB 音量・ミュート** | Feature Unit によるホスト音量・ミュート制御に対応<br/>- 範囲: `-80 dB .. +6 dB`（`0.5 dB` ステップ、1/256 dB 表現）<br/>- ガンマ `0.65` のカーブ補正で聴感上の操作性を改善し、Q15 固定小数点乗算＋int16 飽和演算で適用 |
 | **I2S 出力** | `SPI1 / I2S1`: **Slave TX**, Philips Standard, **16-bit Extended**（32-bit フレーム中 16-bit データ）, 48 kHz<br/>- `DMA2_Stream2` Circular モード（ダブルバッファ: 48 frames × 2 = 1 ms 周期割込） |
 | **リングバッファ** | `AudioRingBuffer<int16_t, 2048>`（`std::atomic` ロックフリー、1024 ステレオフレーム ≒ 21.3 ms）<br/>- 半分（512 フレーム ≒ 10.7 ms）到達で `isReady_ = true`、アンダーラン時は無音補完＆再プリバッファ |
-| **ソフトウェア ASRC & 自動判別** | `AudioResampler::Controller`（`audio_resampler.hpp/.cpp`、HAL/USB スタック非依存）<br/>- 2 段階自動判別: `Detecting (0)` → `FeedbackLocked (1)`（`fbAck >= 4`、バイパス）／`AsrcNoFbPoll (2)`（200 pkt 無応答）／`AsrcFbIgnored (3)`（`|err| > 128` 200 ms 継続）<br/>- 補間カーネル: `AudioResampler::Kernel` 分離設計（Stage 1: 4 点 3 次 Hermite、履歴リング 16 float 確保済みで将来 16-tap FIR へ差し替え可能）<br/>- PI 制御: 臨界減衰（`Kp = 1.3e-4`, `Ki = 2.0e-7 / ms`）、追従範囲 `±1.5%`（`[0.985, 1.015]`） |
+| **ソフトウェア ASRC & 自動判別** | `AudioResampler::Controller`（`audio_resampler.hpp/.cpp`、HAL/USB スタック非依存）<br/>- 2 段階自動判別: `Detecting (0)` → `FeedbackLocked (1)`（`fbAck >= 4`、バイパス）／`AsrcNoFbPoll (2)`（200 pkt 無応答）／`AsrcFbIgnored (3)`（`|err| > 224` かつ 100 ms 窓で非収束が 400 ms 継続）<br/>- 補間カーネル: `AudioResampler::Kernel` 分離設計（Stage 1: 4 点 3 次 Hermite、履歴リング 16 float 確保済みで将来 16-tap FIR へ差し替え可能）<br/>- PI 制御: 臨界減衰（`Kp = 1.3e-4`, `Ki = 2.0e-7 / ms`）、追従範囲 `±1.5%`（`[0.985, 1.015]`） |
 | **割り込み優先度** | NVIC PriorityGroup 4: `OTG_FS_IRQn (1)` > `DMA2_Stream2_IRQn (2)` > `SysTick (15)`（I2S DMA 内 ASRC 処理が USB ISO OUT 受信を遅延させない階層） |
 | **開発言語・環境** | C++14（アプリ・リングバッファ・ASRC・音量計算）+ C11（HAL / USB Middleware）、STM32CubeIDE 1.17.0 |
 
