@@ -1,4 +1,4 @@
-# USB-I2S_Bridge — STM32F411CE 非同期 USB Audio → I2S Slave ブリッジ
+# MXC-03 USB-I2S Bridge (`mxc-03-usb-bridge`) — STM32F411CE 非同期 USB Audio → I2S Slave ブリッジ
 
 **USB-I2S_Bridge** は、メインのデジタルオーディオミキサー **`MXC-03`（STM32H723ZG）** に対して複数の USB ホスト機器（iPhone / iPad / PC / コンソール機など）を同時接続するための **専用 USB Audio → I2S 変換ブリッジ** です。
 
@@ -150,3 +150,13 @@ USB-I2S_Bridge/
   - **通電ホットスワップ**：Switch 再生 → 通電したまま iPhone へ切替時に `AsrcNoFbPoll (mode = 2)` → `FeedbackLocked (mode = 1)` へ自動復帰することを確認済み。
 - **今後の予定**：
   - `AudioResampler::Kernel` の 16 タップ ポリフェーズ Windowed-Sinc FIR（Kaiser 窓 × 64 相）への高音質アップグレード（Stage 2、Issue 管理）。
+
+- **動作確認済みホスト**：Windows 11 / Apple デバイス（iOS / macOS — 初回再生から 4 ms 周期 Feedback 同期を確認済み）
+- **既知の課題**：PS4 や Nintendo Switch などのコンソール機は UAC 1.0 の非同期 Feedback に対応していないため、Feedback 非対応ホストを自動判定してソフトウェア側でクロック差を吸収する仕組みを今後追加予定。
+
+---
+
+## ライセンス
+
+- ユーザー実装コード（LinkSync・リングバッファ・音量カーブ・USB Audio Feedback 制御）: BSD 3-Clause（詳細は [LICENSE.md](LICENSE.md) 参照）
+- STM32F4 HAL / USB Device Library / CMSIS: STMicroelectronics / ARM の各ライセンスに従います。
