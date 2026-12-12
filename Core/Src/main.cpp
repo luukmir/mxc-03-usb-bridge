@@ -22,6 +22,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "audio_resampler.hpp"
 #include "audio_ring_buffer.hpp"
 #include "link_sync.hpp"
 #include "volume_curve.hpp"
@@ -70,6 +71,7 @@ TIM_HandleTypeDef htim3;
 __attribute__((aligned(32))) std::array<int16_t, AudioConfig::DMABufferSize>
     txBuffer;
 AudioRingBuffer<int16_t, AudioConfig::USBRingBufferSize> rxBuffer;
+AudioResampler::Controller gAudioResampler{};
 LinkSync::State gLinkSyncState{};
 volatile uint32_t gUsbGainQ15{VolumeCurve::Q15Unity};
 volatile uint32_t gUsbMute{0U};
@@ -120,7 +122,8 @@ static void renderUsbAudioBlock(uint32_t start, uint32_t end) {
   static std::array<int16_t, AudioConfig::HalfDMABufferSize> tempBuf;
 
   const uint32_t numSamples{end - start};
-  rxBuffer.read(tempBuf.data(), numSamples);
+  const uint32_t numFrames{numSamples / AudioConfig::Channels};
+  gAudioResampler.processBlock(rxBuffer, tempBuf.data(), numFrames);
   g_debug_samples_out += numSamples;
 
   const uint32_t gainQ15 = (gUsbMute != 0U) ? 0U : gUsbGainQ15;
@@ -139,6 +142,7 @@ static void handleAudioBlock(uint32_t start, uint32_t end) {
                                                 shouldResetRxBuffer);
   if (shouldResetRxBuffer) {
     rxBuffer.reset();
+    gAudioResampler.requestReset();
   }
 
   if (!locked) {
@@ -408,7 +412,12 @@ void setUsbMuteState(uint8_t mute) { gUsbMute = (mute != 0U) ? 1U : 0U; }
 
 void rxBufferReset() {
   rxBuffer.reset();
+  gAudioResampler.requestReset();
 }
+
+void audioSyncOnFbAck(void) { gAudioResampler.onUsbFbAck(); }
+
+void audioSyncOnFbIncomplete(void) { gAudioResampler.onUsbFbIncomplete(); }
 
 int32_t rxBufferGetAvailableFrames() {
   return static_cast<int32_t>(rxBuffer.getAvailableFrames());
@@ -419,6 +428,9 @@ void rxBufferWrite(int16_t *data, uint32_t length) {
   }
 
   const size_t written = rxBuffer.write(data, length);
+  if (written > 0U) {
+    gAudioResampler.onUsbRxPacket();
+  }
   g_debug_samples_in += static_cast<uint32_t>(written);
 }
 void HAL_I2S_TxHalfCpltCallback(I2S_HandleTypeDef *hi2s) {

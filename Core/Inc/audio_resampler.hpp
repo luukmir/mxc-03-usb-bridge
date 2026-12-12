@@ -1,0 +1,235 @@
+/**
+ * @file audio_resampler.hpp
+ * @brief Lightweight software ASRC with 2-stage USB Feedback auto-detection.
+ *
+ * Designed to be hardware/USB-stack independent so the same module can be
+ * reused on both mxc-03-usb-bridge (STM32F411) and mxc-03-dsp (STM32H723).
+ *
+ * The interpolation kernel is isolated in AudioResampler::Kernel so Stage 1
+ * (4-point 3rd-order Hermite) can later be upgraded to Stage 2 (16-tap
+ * polyphase windowed-sinc FIR) without touching the PI loop or mode detector.
+ */
+
+#pragma once
+
+#include "audio_ring_buffer.hpp"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+
+namespace AudioResampler {
+
+/** @brief Operating mode of the USB-to-I2S clock synchronization controller. */
+enum class SyncMode : uint8_t {
+  Detecting = 0U,      ///< Initial bypass state; observing host feedback behavior
+  FeedbackLocked = 1U, ///< Host honors Explicit Feedback (bit-exact bypass)
+  AsrcNoFbPoll = 2U,   ///< Host never polled Feedback EP (ASRC active)
+  AsrcFbIgnored = 3U   ///< Host polled Feedback EP but drifted (ASRC active)
+};
+
+/**
+ * @brief Isolated interpolation kernel interface.
+ *
+ * History buffer is already sized to 16 floats (power of 2) so swapping from
+ * 4-point Hermite to a 16-tap polyphase FIR requires editing only Kernel::*.
+ */
+namespace Kernel {
+constexpr size_t TapCount{4U};      ///< 4-point 3rd-order Hermite (Stage 1)
+constexpr size_t HistorySize{16U};  ///< Power of 2 >= TapCount (ready for 16-tap FIR)
+constexpr size_t HistoryMask{HistorySize - 1U};
+/// Center tap offset from writeIdx so Bypass and ASRC(mu=0) align bit-for-bit.
+constexpr size_t CenterTapOffset{(TapCount / 2U) + 1U};
+
+/**
+ * @brief Interpolate one channel sample at fractional offset mu in [0.0f, 1.0f).
+ * @param ring Circular history buffer of size HistorySize.
+ * @param writeIdx Monotonic write index (writeIdx - 1 is newest sample).
+ * @param mu Fractional position between center taps [0.0f, 1.0f).
+ * @return Interpolated sample in int16 scale (not yet clamped).
+ */
+float interpolate(const float (&ring)[HistorySize], size_t writeIdx, float mu);
+} // namespace Kernel
+
+/** @brief Diagnostic snapshot for STM32CubeIDE Live Expressions. */
+struct DebugState {
+  volatile uint8_t mode{0U};           ///< Cast of SyncMode (0..3)
+  volatile uint8_t asrcActive{0U};     ///< 0: bit-exact bypass, 1: ASRC running
+  volatile uint32_t rxPacketCnt{0U};   ///< USB Audio OUT packets since stream start
+  volatile uint32_t fbAckCnt{0U};      ///< Feedback EP 0x81 DataIn completions
+  volatile uint32_t fbIncCnt{0U};      ///< Feedback EP 0x81 IsoINIncomplete events
+  volatile uint32_t driftExceedMs{0U}; ///< Consecutive ms with |err| > threshold
+  volatile int32_t bufAvailFrames{0};  ///< Latest ring buffer fill (frames)
+  volatile int32_t bufErrorFrames{0};  ///< Latest (avail - target) in frames
+  volatile uint32_t ratioPpm{1000000U};///< Current step ratio * 1e6 (1000000 = 1.0)
+  volatile uint32_t overrunCnt{0U};    ///< Ring buffer write overruns
+  volatile uint32_t underrunCnt{0U};   ///< Ring buffer read underruns
+};
+
+/**
+ * @brief Stateful stereo ASRC + 2-stage Feedback host auto-detector.
+ *
+ * Threading model:
+ * - onUsbRxPacket() / onUsbFbAck() / onUsbFbIncomplete() / requestReset()
+ *   are wait-free and safe to call from USB ISR or Thread context.
+ * - processBlock() runs exclusively in the 1 ms I2S/SAI audio DMA ISR.
+ */
+class Controller {
+public:
+  Controller() = default;
+
+  /** @brief Notify that one non-empty USB audio OUT packet was queued. */
+  void onUsbRxPacket();
+
+  /** @brief Notify that the host polled/ACKed Feedback EP (DataIn). */
+  void onUsbFbAck();
+
+  /** @brief Notify that Feedback EP missed a frame (IsoINIncomplete). */
+  void onUsbFbIncomplete();
+
+  /** @brief Request a safe reset of detector/resampler state on stream change. */
+  void requestReset();
+
+  /** @brief Query current synchronization mode. */
+  SyncMode getMode() const {
+    return static_cast<SyncMode>(modeMirror_.load(std::memory_order_relaxed));
+  }
+
+  /**
+   * @brief Produce one stereo block of output frames from the USB ring buffer.
+   * @tparam RingSize Capacity of AudioRingBuffer in int16 samples.
+   * @param rxBuffer Source SPSC ring buffer (interleaved stereo int16).
+   * @param outInterleaved Destination buffer (numFrames * 2 int16 samples).
+   * @param numFrames Number of stereo output frames to generate (e.g. 48).
+   */
+  template <size_t RingSize>
+  void processBlock(AudioRingBuffer<int16_t, RingSize> &rxBuffer,
+                    int16_t *outInterleaved, uint32_t numFrames) {
+    constexpr int32_t TargetFrames{static_cast<int32_t>(RingSize / 4U)};
+
+    syncResetIfRequested();
+
+    const uint32_t rxPkts = usbRxPackets_.load(std::memory_order_relaxed);
+    const uint32_t fbAcks = usbFbAckPackets_.load(std::memory_order_relaxed);
+    const uint32_t fbIncs = usbFbIncPackets_.load(std::memory_order_relaxed);
+
+    const int32_t availFrames =
+        static_cast<int32_t>(rxBuffer.getAvailableFrames());
+    const int32_t errFrames = availFrames - TargetFrames;
+
+    // Wait for ring buffer pre-fill threshold (Size / 2 samples = TargetFrames).
+    if (!rxBuffer.getIsReady() && availFrames < TargetFrames) {
+      for (uint32_t i = 0U; i < numFrames * 2U; ++i) {
+        outInterleaved[i] = 0;
+      }
+      updateDebug(rxPkts, fbAcks, fbIncs, availFrames, errFrames,
+                  rxBuffer.getOverrunCount(), rxBuffer.getUnderrunCount());
+      return;
+    }
+
+    updateMode(rxPkts, fbAcks, errFrames);
+
+    if (mode_ == SyncMode::AsrcNoFbPoll || mode_ == SyncMode::AsrcFbIgnored) {
+      updatePiRatio(errFrames);
+      renderAsrcBlock(rxBuffer, outInterleaved, numFrames);
+    } else {
+      ratio_ = 1.0f;
+      phase_ = 0.0f;
+      integrator_ = 0.0f;
+      renderBypassBlock(rxBuffer, outInterleaved, numFrames);
+    }
+
+    updateDebug(rxPkts, fbAcks, fbIncs,
+                static_cast<int32_t>(rxBuffer.getAvailableFrames()),
+                static_cast<int32_t>(rxBuffer.getAvailableFrames()) -
+                    TargetFrames,
+                rxBuffer.getOverrunCount(), rxBuffer.getUnderrunCount());
+  }
+
+private:
+  // Auto-detection thresholds (1 block = 1 ms)
+  static constexpr uint32_t NoFbPollDetectPackets{200U}; // ~200 ms without ACK
+  static constexpr uint32_t FbLockMinAcks{4U};           // >=4 Feedback ACKs
+  static constexpr int32_t DriftTriggerFrames{128};      // +/-2.67 ms drift
+  static constexpr uint32_t DriftTriggerMs{200U};        // 200 ms sustained
+
+  // Critically damped PI gains (wn ~ 3.14 rad/s, zeta = 1.0 at 48 kHz / 1 ms)
+  static constexpr float PiKp{1.3e-4f};
+  static constexpr float PiKiPerBlock{2.0e-7f};
+  static constexpr float RatioMin{0.992f}; // -8000 ppm
+  static constexpr float RatioMax{1.008f}; // +8000 ppm
+  static constexpr float IntegratorClamp{0.008f};
+  static constexpr float ProportionalClamp{0.005f};
+
+  void syncResetIfRequested();
+  void clearInternalState();
+  void updateMode(uint32_t rxPkts, uint32_t fbAcks, int32_t errFrames);
+  void updatePiRatio(int32_t errFrames);
+  void pushHistoryFrame(int16_t left, int16_t right);
+  static int16_t floatToInt16Saturated(float sample);
+  void updateDebug(uint32_t rxPkts, uint32_t fbAcks, uint32_t fbIncs,
+                   int32_t availFrames, int32_t errFrames, uint32_t overruns,
+                   uint32_t underruns);
+
+  template <size_t RingSize>
+  void renderBypassBlock(AudioRingBuffer<int16_t, RingSize> &rxBuffer,
+                         int16_t *outInterleaved, uint32_t numFrames) {
+    // Keep the circular history warm so switching to ASRC at phase_=0 is
+    // bit-exact and clickless (constant 2-sample delay for 4-tap Hermite).
+    for (uint32_t f = 0U; f < numFrames; ++f) {
+      int16_t inFrame[2]{0, 0};
+      rxBuffer.read(inFrame, 2U);
+      pushHistoryFrame(inFrame[0], inFrame[1]);
+
+      const size_t centerIdx =
+          (histWr_ - Kernel::CenterTapOffset) & Kernel::HistoryMask;
+      outInterleaved[f * 2U] = static_cast<int16_t>(histL_[centerIdx]);
+      outInterleaved[f * 2U + 1U] = static_cast<int16_t>(histR_[centerIdx]);
+    }
+  }
+
+  template <size_t RingSize>
+  void renderAsrcBlock(AudioRingBuffer<int16_t, RingSize> &rxBuffer,
+                       int16_t *outInterleaved, uint32_t numFrames) {
+    // Advance phase & consume integer steps BEFORE interpolating so the very
+    // first ASRC frame after Bypass (which output hist[W - CenterTapOffset] at
+    // phase_=0) lands at exact continuous position t = (N - delay) + ratio_.
+    for (uint32_t f = 0U; f < numFrames; ++f) {
+      phase_ += ratio_;
+      while (phase_ >= 1.0f) {
+        phase_ -= 1.0f;
+        int16_t nextFrame[2]{0, 0};
+        rxBuffer.read(nextFrame, 2U);
+        pushHistoryFrame(nextFrame[0], nextFrame[1]);
+      }
+
+      const float outL = Kernel::interpolate(histL_, histWr_, phase_);
+      const float outR = Kernel::interpolate(histR_, histWr_, phase_);
+      outInterleaved[f * 2U] = floatToInt16Saturated(outL);
+      outInterleaved[f * 2U + 1U] = floatToInt16Saturated(outR);
+    }
+  }
+
+  // Wait-free atomic counters written by USB ISR / reset callers
+  std::atomic<uint32_t> usbRxPackets_{0U};
+  std::atomic<uint32_t> usbFbAckPackets_{0U};
+  std::atomic<uint32_t> usbFbIncPackets_{0U};
+  std::atomic<uint32_t> resetSeq_{0U};
+  std::atomic<uint8_t> modeMirror_{static_cast<uint8_t>(SyncMode::Detecting)};
+
+  // Audio DMA ISR-only state
+  uint32_t lastResetSeq_{0U};
+  SyncMode mode_{SyncMode::Detecting};
+  uint32_t driftExceedMs_{0U};
+  float phase_{0.0f};
+  float ratio_{1.0f};
+  float integrator_{0.0f};
+  size_t histWr_{0U};
+  float histL_[Kernel::HistorySize]{};
+  float histR_[Kernel::HistorySize]{};
+};
+
+} // namespace AudioResampler
+
+/** @brief Global diagnostic variable for STM32CubeIDE Live Expressions. */
+extern AudioResampler::DebugState gAsrcDbg;

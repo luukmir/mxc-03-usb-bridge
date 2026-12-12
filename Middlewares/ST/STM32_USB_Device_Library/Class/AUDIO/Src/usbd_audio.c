@@ -66,6 +66,8 @@ EndBSPDependencies */
 extern TIM_HandleTypeDef htim3;
 
 extern int32_t rxBufferGetAvailableFrames(void);
+extern void audioSyncOnFbAck(void);
+extern void audioSyncOnFbIncomplete(void);
 /** @addtogroup STM32_USB_DEVICE_LIBRARY
   * @{
   */
@@ -941,6 +943,7 @@ static uint8_t USBD_AUDIO_DataIn(USBD_HandleTypeDef *pdev, uint8_t epnum) {
 
   if (epnum == (AUDIOInEpAdd & 0xFU)) {
     haudio->fb_tx_busy = 0U;
+    audioSyncOnFbAck();
 
     /* Immediately arm feedback for the next USB frame (covers both even/odd). */
     if (haudio->alt_setting == 1U) {
@@ -1062,6 +1065,7 @@ static uint8_t USBD_AUDIO_IsoINIncomplete(USBD_HandleTypeDef *pdev,
   haudio = (USBD_AUDIO_HandleTypeDef *)pdev->pClassDataCmsit[pdev->classId];
 
   if ((haudio != NULL) && (epnum == (AUDIOInEpAdd & 0xFU))) {
+    audioSyncOnFbIncomplete();
     if (haudio->fb_tx_busy != 0U) {
       haudio->fb_tx_busy = 0U;
       USBD_LL_FlushEP(pdev, AUDIOInEpAdd);
