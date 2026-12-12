@@ -163,12 +163,14 @@ private:
   static constexpr int32_t DriftTriggerFrames{128};      // +/-2.67 ms drift
   static constexpr uint32_t DriftTriggerMs{200U};        // 200 ms sustained
 
-  // Critically damped PI gains (wn ~ 3.14 rad/s, zeta = 1.0 at 48 kHz / 1 ms)
+  // Critically damped PI gains (wn ~ 3.14 rad/s, zeta = 1.0 at 48 kHz / 1 ms).
+  // Clamp widened to +/-1.5% (+/-15,000 ppm) to give ample headroom over
+  // measured Switch-vs-H723 clock offset (~+6,250 ppm).
   static constexpr float PiKp{1.3e-4f};
   static constexpr float PiKiPerBlock{2.0e-7f};
-  static constexpr float RatioMin{0.992f}; // -8000 ppm
-  static constexpr float RatioMax{1.008f}; // +8000 ppm
-  static constexpr float IntegratorClamp{0.008f};
+  static constexpr float RatioMin{0.985f}; // -15,000 ppm
+  static constexpr float RatioMax{1.015f}; // +15,000 ppm
+  static constexpr float IntegratorClamp{0.015f};
   static constexpr float ProportionalClamp{0.005f};
 
   void syncResetIfRequested();

@@ -32,24 +32,19 @@ float interpolate(const float (&ring)[HistorySize], size_t writeIdx, float mu) {
 } // namespace Kernel
 
 void Controller::onUsbRxPacket() {
-  usbRxPackets_.store(usbRxPackets_.load(std::memory_order_relaxed) + 1U,
-                      std::memory_order_relaxed);
+  usbRxPackets_.fetch_add(1U, std::memory_order_relaxed);
 }
 
 void Controller::onUsbFbAck() {
-  usbFbAckPackets_.store(usbFbAckPackets_.load(std::memory_order_relaxed) + 1U,
-                         std::memory_order_relaxed);
+  usbFbAckPackets_.fetch_add(1U, std::memory_order_relaxed);
 }
 
 void Controller::onUsbFbIncomplete() {
-  usbFbIncPackets_.store(usbFbIncPackets_.load(std::memory_order_relaxed) + 1U,
-                         std::memory_order_relaxed);
+  usbFbIncPackets_.fetch_add(1U, std::memory_order_relaxed);
 }
 
 void Controller::onUsbIsoOutIncomplete() {
-  usbIsoOutIncPackets_.store(
-      usbIsoOutIncPackets_.load(std::memory_order_relaxed) + 1U,
-      std::memory_order_relaxed);
+  usbIsoOutIncPackets_.fetch_add(1U, std::memory_order_relaxed);
 }
 
 void Controller::requestReset() {
@@ -59,8 +54,7 @@ void Controller::requestReset() {
   usbIsoOutIncPackets_.store(0U, std::memory_order_relaxed);
   modeMirror_.store(static_cast<uint8_t>(SyncMode::Detecting),
                     std::memory_order_release);
-  resetSeq_.store(resetSeq_.load(std::memory_order_relaxed) + 1U,
-                  std::memory_order_release);
+  resetSeq_.fetch_add(1U, std::memory_order_release);
 }
 
 void Controller::syncResetIfRequested() {
