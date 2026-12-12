@@ -58,6 +58,7 @@ struct DebugState {
   volatile uint32_t rxPacketCnt{0U};   ///< USB Audio OUT packets since stream start
   volatile uint32_t fbAckCnt{0U};      ///< Feedback EP 0x81 DataIn completions
   volatile uint32_t fbIncCnt{0U};      ///< Feedback EP 0x81 IsoINIncomplete events
+  volatile uint32_t isoOutIncCnt{0U};  ///< Audio OUT EP 0x01 IsoOutIncomplete events
   volatile uint32_t driftExceedMs{0U}; ///< Consecutive ms with |err| > threshold
   volatile int32_t bufAvailFrames{0};  ///< Latest ring buffer fill (frames)
   volatile int32_t bufErrorFrames{0};  ///< Latest (avail - target) in frames
@@ -87,12 +88,20 @@ public:
   /** @brief Notify that Feedback EP missed a frame (IsoINIncomplete). */
   void onUsbFbIncomplete();
 
+  /** @brief Notify that Audio OUT EP missed a frame (IsoOutIncomplete). */
+  void onUsbIsoOutIncomplete();
+
   /** @brief Request a safe reset of detector/resampler state on stream change. */
   void requestReset();
 
   /** @brief Query current synchronization mode. */
   SyncMode getMode() const {
     return static_cast<SyncMode>(modeMirror_.load(std::memory_order_relaxed));
+  }
+
+  /** @brief True once confirmed host never polls Feedback EP 0x81. */
+  bool isFeedbackPollDisabled() const {
+    return getMode() == SyncMode::AsrcNoFbPoll;
   }
 
   /**
@@ -112,6 +121,7 @@ public:
     const uint32_t rxPkts = usbRxPackets_.load(std::memory_order_relaxed);
     const uint32_t fbAcks = usbFbAckPackets_.load(std::memory_order_relaxed);
     const uint32_t fbIncs = usbFbIncPackets_.load(std::memory_order_relaxed);
+    const uint32_t outIncs = usbIsoOutIncPackets_.load(std::memory_order_relaxed);
 
     const int32_t availFrames =
         static_cast<int32_t>(rxBuffer.getAvailableFrames());
@@ -122,7 +132,7 @@ public:
       for (uint32_t i = 0U; i < numFrames * 2U; ++i) {
         outInterleaved[i] = 0;
       }
-      updateDebug(rxPkts, fbAcks, fbIncs, availFrames, errFrames,
+      updateDebug(rxPkts, fbAcks, fbIncs, outIncs, availFrames, errFrames,
                   rxBuffer.getOverrunCount(), rxBuffer.getUnderrunCount());
       return;
     }
@@ -139,11 +149,11 @@ public:
       renderBypassBlock(rxBuffer, outInterleaved, numFrames);
     }
 
-    updateDebug(rxPkts, fbAcks, fbIncs,
-                static_cast<int32_t>(rxBuffer.getAvailableFrames()),
-                static_cast<int32_t>(rxBuffer.getAvailableFrames()) -
-                    TargetFrames,
-                rxBuffer.getOverrunCount(), rxBuffer.getUnderrunCount());
+    const int32_t postAvail =
+        static_cast<int32_t>(rxBuffer.getAvailableFrames());
+    updateDebug(rxPkts, fbAcks, fbIncs, outIncs, postAvail,
+                postAvail - TargetFrames, rxBuffer.getOverrunCount(),
+                rxBuffer.getUnderrunCount());
   }
 
 private:
@@ -168,18 +178,23 @@ private:
   void pushHistoryFrame(int16_t left, int16_t right);
   static int16_t floatToInt16Saturated(float sample);
   void updateDebug(uint32_t rxPkts, uint32_t fbAcks, uint32_t fbIncs,
-                   int32_t availFrames, int32_t errFrames, uint32_t overruns,
-                   uint32_t underruns);
+                   uint32_t outIncs, int32_t availFrames, int32_t errFrames,
+                   uint32_t overruns, uint32_t underruns);
+
+  static constexpr uint32_t MaxBatchInputFrames{64U};
 
   template <size_t RingSize>
   void renderBypassBlock(AudioRingBuffer<int16_t, RingSize> &rxBuffer,
                          int16_t *outInterleaved, uint32_t numFrames) {
+    int16_t inBuf[MaxBatchInputFrames * 2U];
+    const uint32_t frames =
+        (numFrames <= MaxBatchInputFrames) ? numFrames : MaxBatchInputFrames;
+    rxBuffer.read(inBuf, frames * 2U);
+
     // Keep the circular history warm so switching to ASRC at phase_=0 is
     // bit-exact and clickless (constant 2-sample delay for 4-tap Hermite).
-    for (uint32_t f = 0U; f < numFrames; ++f) {
-      int16_t inFrame[2]{0, 0};
-      rxBuffer.read(inFrame, 2U);
-      pushHistoryFrame(inFrame[0], inFrame[1]);
+    for (uint32_t f = 0U; f < frames; ++f) {
+      pushHistoryFrame(inBuf[f * 2U], inBuf[f * 2U + 1U]);
 
       const size_t centerIdx =
           (histWr_ - Kernel::CenterTapOffset) & Kernel::HistoryMask;
@@ -191,16 +206,38 @@ private:
   template <size_t RingSize>
   void renderAsrcBlock(AudioRingBuffer<int16_t, RingSize> &rxBuffer,
                        int16_t *outInterleaved, uint32_t numFrames) {
+    // Pre-calculate exact input frames consumed in this block so we perform
+    // only ONE atomic SPSC read() instead of 48 per-frame calls.
+    float simPhase = phase_;
+    uint32_t neededFrames = 0U;
+    for (uint32_t f = 0U; f < numFrames; ++f) {
+      simPhase += ratio_;
+      while (simPhase >= 1.0f) {
+        simPhase -= 1.0f;
+        ++neededFrames;
+      }
+    }
+
+    int16_t inBuf[MaxBatchInputFrames * 2U];
+    if (neededFrames > MaxBatchInputFrames) {
+      neededFrames = MaxBatchInputFrames;
+    }
+    if (neededFrames > 0U) {
+      rxBuffer.read(inBuf, neededFrames * 2U);
+    }
+
     // Advance phase & consume integer steps BEFORE interpolating so the very
     // first ASRC frame after Bypass (which output hist[W - CenterTapOffset] at
     // phase_=0) lands at exact continuous position t = (N - delay) + ratio_.
+    uint32_t inIdx = 0U;
     for (uint32_t f = 0U; f < numFrames; ++f) {
       phase_ += ratio_;
       while (phase_ >= 1.0f) {
         phase_ -= 1.0f;
-        int16_t nextFrame[2]{0, 0};
-        rxBuffer.read(nextFrame, 2U);
-        pushHistoryFrame(nextFrame[0], nextFrame[1]);
+        if (inIdx < neededFrames) {
+          pushHistoryFrame(inBuf[inIdx * 2U], inBuf[inIdx * 2U + 1U]);
+          ++inIdx;
+        }
       }
 
       const float outL = Kernel::interpolate(histL_, histWr_, phase_);
@@ -214,6 +251,7 @@ private:
   std::atomic<uint32_t> usbRxPackets_{0U};
   std::atomic<uint32_t> usbFbAckPackets_{0U};
   std::atomic<uint32_t> usbFbIncPackets_{0U};
+  std::atomic<uint32_t> usbIsoOutIncPackets_{0U};
   std::atomic<uint32_t> resetSeq_{0U};
   std::atomic<uint8_t> modeMirror_{static_cast<uint8_t>(SyncMode::Detecting)};
 

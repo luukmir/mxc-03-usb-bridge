@@ -68,6 +68,8 @@ extern TIM_HandleTypeDef htim3;
 extern int32_t rxBufferGetAvailableFrames(void);
 extern void audioSyncOnFbAck(void);
 extern void audioSyncOnFbIncomplete(void);
+extern void audioSyncOnIsoOutIncomplete(void);
+extern uint8_t audioSyncIsFbPollDisabled(void);
 /** @addtogroup STM32_USB_DEVICE_LIBRARY
   * @{
   */
@@ -513,7 +515,7 @@ static void Audio_QueueFeedbackPacket(USBD_HandleTypeDef *pdev,
   ((USB_OTG_DeviceTypeDef *)((uint32_t)USB_OTG_FS + USB_OTG_DEVICE_BASE))
 #endif
 
-  if (haudio->fb_tx_busy != 0U) {
+  if ((haudio->fb_tx_busy != 0U) || (audioSyncIsFbPollDisabled() != 0U)) {
     return;
   }
 
@@ -1098,6 +1100,7 @@ static uint8_t USBD_AUDIO_IsoOutIncomplete(USBD_HandleTypeDef *pdev,
   haudio = (USBD_AUDIO_HandleTypeDef *)pdev->pClassDataCmsit[pdev->classId];
 
   /* USER CODE BEGIN */
+  audioSyncOnIsoOutIncomplete();
   /* Do NOT flush shared RX FIFO (USB_FlushRxFifo would drop EP0 packets). */
   /* USER CODE END */
 

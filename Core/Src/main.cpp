@@ -189,6 +189,11 @@ int main(void)
   MX_I2S1_Init();
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
+  // Keep USB OTG_FS higher priority than I2S TX DMA so ISO OUT re-arming is
+  // never delayed across a 1 ms SOF even/odd frame boundary during ASRC work.
+  HAL_NVIC_SetPriority(OTG_FS_IRQn, 1, 0);
+  HAL_NVIC_SetPriority(DMA2_Stream2_IRQn, 2, 0);
+
   setF411Ready(false);
   HAL_Delay(LinkSync::ReadyDeassertHoldMs);
   LinkSync::fillDummyPattern(txBuffer.data(), 0U,
@@ -418,6 +423,14 @@ void rxBufferReset() {
 void audioSyncOnFbAck(void) { gAudioResampler.onUsbFbAck(); }
 
 void audioSyncOnFbIncomplete(void) { gAudioResampler.onUsbFbIncomplete(); }
+
+void audioSyncOnIsoOutIncomplete(void) {
+  gAudioResampler.onUsbIsoOutIncomplete();
+}
+
+uint8_t audioSyncIsFbPollDisabled(void) {
+  return gAudioResampler.isFeedbackPollDisabled() ? 1U : 0U;
+}
 
 int32_t rxBufferGetAvailableFrames() {
   return static_cast<int32_t>(rxBuffer.getAvailableFrames());

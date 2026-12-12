@@ -46,10 +46,19 @@ void Controller::onUsbFbIncomplete() {
                          std::memory_order_relaxed);
 }
 
+void Controller::onUsbIsoOutIncomplete() {
+  usbIsoOutIncPackets_.store(
+      usbIsoOutIncPackets_.load(std::memory_order_relaxed) + 1U,
+      std::memory_order_relaxed);
+}
+
 void Controller::requestReset() {
   usbRxPackets_.store(0U, std::memory_order_relaxed);
   usbFbAckPackets_.store(0U, std::memory_order_relaxed);
   usbFbIncPackets_.store(0U, std::memory_order_relaxed);
+  usbIsoOutIncPackets_.store(0U, std::memory_order_relaxed);
+  modeMirror_.store(static_cast<uint8_t>(SyncMode::Detecting),
+                    std::memory_order_release);
   resetSeq_.store(resetSeq_.load(std::memory_order_relaxed) + 1U,
                   std::memory_order_release);
 }
@@ -164,8 +173,9 @@ int16_t Controller::floatToInt16Saturated(float sample) {
 }
 
 void Controller::updateDebug(uint32_t rxPkts, uint32_t fbAcks, uint32_t fbIncs,
-                             int32_t availFrames, int32_t errFrames,
-                             uint32_t overruns, uint32_t underruns) {
+                             uint32_t outIncs, int32_t availFrames,
+                             int32_t errFrames, uint32_t overruns,
+                             uint32_t underruns) {
   gAsrcDbg.mode = static_cast<uint8_t>(mode_);
   gAsrcDbg.asrcActive =
       (mode_ == SyncMode::AsrcNoFbPoll || mode_ == SyncMode::AsrcFbIgnored)
@@ -174,6 +184,7 @@ void Controller::updateDebug(uint32_t rxPkts, uint32_t fbAcks, uint32_t fbIncs,
   gAsrcDbg.rxPacketCnt = rxPkts;
   gAsrcDbg.fbAckCnt = fbAcks;
   gAsrcDbg.fbIncCnt = fbIncs;
+  gAsrcDbg.isoOutIncCnt = outIncs;
   gAsrcDbg.driftExceedMs = driftExceedMs_;
   gAsrcDbg.bufAvailFrames = availFrames;
   gAsrcDbg.bufErrorFrames = errFrames;
