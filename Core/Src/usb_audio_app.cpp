@@ -72,6 +72,8 @@ uint32_t currentSampleRate{BRIDGE_USB_AUDIO_SAMPLE_RATE};
 
 std::atomic<bool> spkStreaming{false};
 std::atomic<bool> linkLocked{false};
+uint8_t activeSpkAlt{0U};
+uint8_t suspendedSpkAlt{0U};
 
 // Precomputed Q15 gains updated in Thread mode (EP0 control) and read in
 // Priority-2 I2S TX DMA ISR (32-bit aligned single-instruction LDR/STR).
@@ -155,6 +157,7 @@ void stopSpeakerStream() {
   fbState.tim3Initialized = false;
   fbState.windowCnt = 0U;
 
+  activeSpkAlt = 0U;
   gUsbAudioDbg.spkAlt = 0U;
   gUsbAudioDbg.rxAvailFrames = 0U;
   gUsbAudioDbg.fbTrimQ16 = 0;
@@ -172,6 +175,7 @@ void startSpeakerStream(uint8_t alt) {
   // the very first polling opportunity (prevents silent first-playback quirk).
   tud_audio_fb_set(FeedbackNominalQ16);
 
+  activeSpkAlt = alt;
   gUsbAudioDbg.spkAlt = alt;
   gUsbAudioDbg.rxAvailFrames = 0U;
   gUsbAudioDbg.rxOverrunCnt = 0U;
@@ -403,6 +407,7 @@ USB_HOT_FN void processSpeakerBlock(int16_t *outInterleaved,
 extern "C" {
 
 void tud_mount_cb(void) {
+  suspendedSpkAlt = 0U;
   resetFeatureState();
   gUsbAudioDbg.mounted = 1U;
   gUsbAudioDbg.suspended = 0U;
@@ -410,6 +415,7 @@ void tud_mount_cb(void) {
 }
 
 void tud_umount_cb(void) {
+  suspendedSpkAlt = 0U;
   stopSpeakerStream();
   resetFeatureState();
   gUsbAudioDbg.mounted = 0U;
@@ -418,11 +424,21 @@ void tud_umount_cb(void) {
 
 void tud_suspend_cb(bool remote_wakeup_en) {
   (void)remote_wakeup_en;
+  // Remember active alternate setting so Resume works even if the host does
+  // not re-issue SET_INTERFACE(1, 1) after USB Selective Suspend / sleep.
+  suspendedSpkAlt = activeSpkAlt;
   stopSpeakerStream();
   gUsbAudioDbg.suspended = 1U;
 }
 
-void tud_resume_cb(void) { gUsbAudioDbg.suspended = 0U; }
+void tud_resume_cb(void) {
+  gUsbAudioDbg.suspended = 0U;
+  if (suspendedSpkAlt != 0U) {
+    const uint8_t alt = suspendedSpkAlt;
+    suspendedSpkAlt = 0U;
+    startSpeakerStream(alt);
+  }
+}
 
 bool tud_audio_set_itf_cb(uint8_t rhport,
                           tusb_control_request_t const *p_request) {
@@ -432,6 +448,7 @@ bool tud_audio_set_itf_cb(uint8_t rhport,
 
   ++gUsbAudioDbg.setItfCnt;
   if (itf == ITF_NUM_AUDIO_STREAMING_SPK) {
+    suspendedSpkAlt = 0U;
     if (alt != 0U) {
       startSpeakerStream(alt);
     } else {

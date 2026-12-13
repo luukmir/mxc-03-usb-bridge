@@ -11,7 +11,7 @@ namespace LinkSync {
 constexpr int16_t PatternWordLeft{static_cast<int16_t>(0x96A5)};
 constexpr int16_t PatternWordRight{static_cast<int16_t>(0x5A69)};
 constexpr uint32_t RetryChunksBeforeRestart{32};
-constexpr uint32_t ReadyDeassertHoldMs{2};
+constexpr uint32_t ReadyDeassertHoldMs{5};
 
 /** @brief Runtime LinkSync state (visible to debugger Live Expressions). */
 struct State {

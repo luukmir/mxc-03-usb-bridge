@@ -297,3 +297,63 @@ TEST_CASE(resampler_kernel_16tap_fir_flatness_and_sinad) {
     CHECK(sinadDb > 80.0);
   }
 }
+
+TEST_CASE(resampler_pause_underrun_fades_and_resets_pi) {
+  AudioRingBuffer<int16_t, TestRingSize> rb;
+  AudioResampler::Controller ctrl;
+  std::array<int16_t, BlockFrames * 2U> out{};
+
+  auto pushDc = [&](uint32_t frames, int16_t valL, int16_t valR) {
+    std::vector<int16_t> buf(frames * 2U);
+    for (uint32_t f = 0U; f < frames; ++f) {
+      buf[f * 2U] = valL;
+      buf[f * 2U + 1U] = valR;
+    }
+    rb.write(buf.data(), buf.size());
+  };
+
+  pushDc(512U, 12000, -12000);
+  for (int i = 0; i < 11; ++i) {
+    ctrl.onUsbRxPacket();
+  }
+  for (int ms = 0; ms < 240; ++ms) {
+    pushDc(BlockFrames, 12000, -12000);
+    ctrl.onUsbRxPacket();
+    ctrl.processBlock(rb, out.data(), BlockFrames);
+  }
+  CHECK(ctrl.getMode() == AudioResampler::SyncMode::AsrcNoFbPoll);
+  CHECK_NEAR(out[(BlockFrames - 1U) * 2U], 12000.0, 200.0);
+
+  int pauseBlocks = 0;
+  while (rb.getIsReady() && pauseBlocks < 30) {
+    ctrl.processBlock(rb, out.data(), BlockFrames);
+    ++pauseBlocks;
+  }
+  CHECK(!rb.getIsReady());
+
+  ctrl.processBlock(rb, out.data(), BlockFrames);
+  CHECK(ctrl.getMode() == AudioResampler::SyncMode::AsrcNoFbPoll);
+  CHECK(gAsrcDbg.ratioPpm == 1000000U);
+
+  for (int ms = 0; ms < 5; ++ms) {
+    ctrl.processBlock(rb, out.data(), BlockFrames);
+  }
+  CHECK(out[(BlockFrames - 1U) * 2U] == 0);
+  CHECK(out[(BlockFrames - 1U) * 2U + 1U] == 0);
+
+  pushDc(512U, 12000, -12000);
+  for (int i = 0; i < 11; ++i) {
+    ctrl.onUsbRxPacket();
+  }
+  ctrl.processBlock(rb, out.data(), BlockFrames);
+  CHECK(std::abs(out[0]) < 200);
+  CHECK(std::abs(out[1]) < 200);
+
+  for (int ms = 0; ms < 5; ++ms) {
+    pushDc(BlockFrames, 12000, -12000);
+    ctrl.onUsbRxPacket();
+    ctrl.processBlock(rb, out.data(), BlockFrames);
+  }
+  CHECK_NEAR(out[(BlockFrames - 1U) * 2U], 12000.0, 200.0);
+  CHECK_NEAR(out[(BlockFrames - 1U) * 2U + 1U], -12000.0, 200.0);
+}

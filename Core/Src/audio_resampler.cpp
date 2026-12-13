@@ -245,6 +245,75 @@ void Controller::clearInternalState() {
   histWr_ = 0U;
   std::memset(histL_, 0, sizeof(histL_));
   std::memset(histR_, 0, sizeof(histR_));
+  wasStreamingAudio_ = false;
+  fadeOutRemaining_ = 0U;
+  resumeFadeRemaining_ = 0U;
+  lastOutL_ = 0;
+  lastOutR_ = 0;
+}
+
+void Controller::onUnderrunPause() {
+  wasStreamingAudio_ = false;
+  // Preserve detected SyncMode (e.g. FeedbackLocked or AsrcNoFbPoll), but
+  // clear FIR history and reset PI/drift state so resuming after a pause does
+  // not replay stale samples or suffer integrator windup.
+  driftExceedMs_ = 0U;
+  driftWindowMs_ = 0U;
+  driftWindowStartAbsErr_ = 0;
+  phase_ = 0.0f;
+  ratio_ = 1.0f;
+  integrator_ = 0.0f;
+  histWr_ = 0U;
+  std::memset(histL_, 0, sizeof(histL_));
+  std::memset(histR_, 0, sizeof(histR_));
+  fadeOutRemaining_ =
+      (lastOutL_ != 0 || lastOutR_ != 0) ? PauseFadeFrames : 0U;
+  resumeFadeRemaining_ = PauseFadeFrames;
+}
+
+void Controller::renderFadeOutTail(int16_t *outInterleaved,
+                                   uint32_t numFrames) {
+  if (fadeOutRemaining_ == 0U) {
+    std::memset(outInterleaved, 0,
+                static_cast<size_t>(numFrames) * 2U * sizeof(int16_t));
+    return;
+  }
+
+  constexpr float InvFadeFrames{1.0f / static_cast<float>(PauseFadeFrames)};
+  const float startL = static_cast<float>(lastOutL_);
+  const float startR = static_cast<float>(lastOutR_);
+
+  for (uint32_t f = 0U; f < numFrames; ++f) {
+    if (fadeOutRemaining_ > 0U) {
+      --fadeOutRemaining_;
+      const float gain = static_cast<float>(fadeOutRemaining_) * InvFadeFrames;
+      outInterleaved[f * 2U] = floatToInt16Saturated(startL * gain);
+      outInterleaved[f * 2U + 1U] = floatToInt16Saturated(startR * gain);
+    } else {
+      outInterleaved[f * 2U] = 0;
+      outInterleaved[f * 2U + 1U] = 0;
+    }
+  }
+
+  if (fadeOutRemaining_ == 0U) {
+    lastOutL_ = 0;
+    lastOutR_ = 0;
+  }
+}
+
+void Controller::applyResumeFadeIn(int16_t *outInterleaved,
+                                   uint32_t numFrames) {
+  constexpr float InvFadeFrames{1.0f / static_cast<float>(PauseFadeFrames)};
+
+  for (uint32_t f = 0U; f < numFrames && resumeFadeRemaining_ > 0U; ++f) {
+    const uint32_t elapsed = PauseFadeFrames - resumeFadeRemaining_;
+    const float gain = static_cast<float>(elapsed) * InvFadeFrames;
+    outInterleaved[f * 2U] = floatToInt16Saturated(
+        static_cast<float>(outInterleaved[f * 2U]) * gain);
+    outInterleaved[f * 2U + 1U] = floatToInt16Saturated(
+        static_cast<float>(outInterleaved[f * 2U + 1U]) * gain);
+    --resumeFadeRemaining_;
+  }
 }
 
 void Controller::updateMode(uint32_t rxPkts, uint32_t fbAcks,
