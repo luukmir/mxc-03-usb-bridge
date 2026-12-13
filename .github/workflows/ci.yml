@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  firmware-build:
+    name: ARM Firmware Build (STM32F411CEU6)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ARM GNU Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-arm-none-eabi \
+            binutils-arm-none-eabi \
+            libnewlib-arm-none-eabi \
+            libstdc++-arm-none-eabi-newlib
+          arm-none-eabi-gcc --version
+
+      - name: Build firmware & report memory usage
+        run: |
+          make -j"$(nproc)" 2>&1 | tee build_output.log
+
+      - name: Check audio_resampler.o symbols (no soft-double / libm)
+        run: |
+          make check-symbols
+
+      - name: Publish memory summary
+        run: |
+          {
+            echo "### STM32F411CEU6 Firmware Memory Usage"
+            echo '```text'
+            arm-none-eabi-size build/USB-I2S_Bridge.elf
+            echo ""
+            grep -E "Memory region|FLASH|RAM" build_output.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  host-unit-tests:
+    name: Host C++ Unit Tests (ASan + UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build & run unit tests
+        run: |
+          make test HOST_CXXFLAGS="-std=c++14 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer"
