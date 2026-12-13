@@ -18,13 +18,13 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
-#include "usb_device.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include "audio_resampler.hpp"
-#include "audio_ring_buffer.hpp"
 #include "link_sync.hpp"
+#include "tusb.h"
+#include "usb_audio_app.hpp"
+#include "usb_hw.h"
 #include "volume_curve.hpp"
 
 #include <array>
@@ -46,10 +46,8 @@ constexpr uint32_t FramesPerBlock{SampleRate / 1000};
 constexpr uint32_t SamplesPerBlock{FramesPerBlock * Channels};
 constexpr uint32_t DMABufferSize{SamplesPerBlock * 2};
 constexpr uint32_t HalfDMABufferSize{DMABufferSize / 2};
-constexpr uint32_t USBRingBufferSize{2048};
 } // namespace AudioConfig
 
-volatile uint32_t g_debug_samples_in = 0;
 volatile uint32_t g_debug_samples_out = 0;
 volatile uint32_t g_debug_dma_half_callbacks = 0;
 volatile uint32_t g_debug_dma_full_callbacks = 0;
@@ -58,7 +56,11 @@ volatile uint32_t g_debug_dma_full_callbacks = 0;
 
 /* Private macro -------------------------------------------------------------*/
 /* USER CODE BEGIN PM */
-
+#if defined(__arm__) && defined(__GNUC__) && !defined(__clang__)
+#define AUDIO_ISR_HOT_FN __attribute__((optimize("O2")))
+#else
+#define AUDIO_ISR_HOT_FN
+#endif
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
@@ -70,11 +72,7 @@ TIM_HandleTypeDef htim3;
 /* USER CODE BEGIN PV */
 __attribute__((aligned(32))) std::array<int16_t, AudioConfig::DMABufferSize>
     txBuffer;
-AudioRingBuffer<int16_t, AudioConfig::USBRingBufferSize> rxBuffer;
-AudioResampler::Controller gAudioResampler{};
 LinkSync::State gLinkSyncState{};
-volatile uint32_t gUsbGainQ15{VolumeCurve::Q15Unity};
-volatile uint32_t gUsbMute{0U};
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -118,22 +116,25 @@ static void renderDummyAudioBlock(uint32_t start, uint32_t end) {
   LinkSync::fillDummyPattern(txBuffer.data(), start, end);
 }
 
-static void renderUsbAudioBlock(uint32_t start, uint32_t end) {
+AUDIO_ISR_HOT_FN static void renderUsbAudioBlock(uint32_t start, uint32_t end) {
   static std::array<int16_t, AudioConfig::HalfDMABufferSize> tempBuf;
 
   const uint32_t numSamples{end - start};
   const uint32_t numFrames{numSamples / AudioConfig::Channels};
-  gAudioResampler.processBlock(rxBuffer, tempBuf.data(), numFrames);
+  UsbAudio::processSpeakerBlock(tempBuf.data(), numFrames);
   g_debug_samples_out += numSamples;
 
-  const uint32_t gainQ15 = (gUsbMute != 0U) ? 0U : gUsbGainQ15;
+  const uint32_t gainLeftQ15 = UsbAudio::getSpeakerGainLeftQ15();
+  const uint32_t gainRightQ15 = UsbAudio::getSpeakerGainRightQ15();
 
-  for (uint32_t i = start, j = 0; i < end; ++i, ++j) {
-    txBuffer[i] = VolumeCurve::scaleAndSaturateQ15(tempBuf[j], gainQ15);
+  for (uint32_t i = start, j = 0U; i < end; i += 2U, j += 2U) {
+    txBuffer[i] = VolumeCurve::scaleAndSaturateQ15(tempBuf[j], gainLeftQ15);
+    txBuffer[i + 1U] =
+        VolumeCurve::scaleAndSaturateQ15(tempBuf[j + 1U], gainRightQ15);
   }
 }
 
-static void handleAudioBlock(uint32_t start, uint32_t end) {
+AUDIO_ISR_HOT_FN static void handleAudioBlock(uint32_t start, uint32_t end) {
   const bool h723ReadyNow = HAL_GPIO_ReadPin(H723_READY_IN_GPIO_Port,
                                              H723_READY_IN_Pin) == GPIO_PIN_SET;
 
@@ -141,9 +142,9 @@ static void handleAudioBlock(uint32_t start, uint32_t end) {
   const bool locked = LinkSync::updateLockState(gLinkSyncState, h723ReadyNow,
                                                 shouldResetRxBuffer);
   if (shouldResetRxBuffer) {
-    rxBuffer.reset();
-    gAudioResampler.requestReset();
+    UsbAudio::resetRxPath();
   }
+  UsbAudio::setLinkLocked(locked);
 
   if (!locked) {
     renderDummyAudioBlock(start, end);
@@ -185,14 +186,17 @@ int main(void)
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
   MX_DMA_Init();
-  MX_USB_DEVICE_Init();
   MX_I2S1_Init();
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
-  // Keep USB OTG_FS higher priority than I2S TX DMA so ISO OUT re-arming is
-  // never delayed across a 1 ms SOF even/odd frame boundary during ASRC work.
-  HAL_NVIC_SetPriority(OTG_FS_IRQn, 1, 0);
+  // Keep I2S TX DMA below USB OTG_FS (Priority 1 configured in USB_HW_Init) so
+  // ISO OUT re-arming is never delayed across a 1 ms SOF even/odd boundary.
   HAL_NVIC_SetPriority(DMA2_Stream2_IRQn, 2, 0);
+
+  if (HAL_TIM_Base_Start(&htim3) != HAL_OK)
+  {
+    Error_Handler();
+  }
 
   setF411Ready(false);
   HAL_Delay(LinkSync::ReadyDeassertHoldMs);
@@ -207,8 +211,8 @@ int main(void)
 
   setF411Ready(true);
 
-  if (HAL_TIM_Base_Start(&htim3) != HAL_OK)
-  {
+  USB_HW_Init();
+  if (!tusb_init()) {
     Error_Handler();
   }
   /* USER CODE END 2 */
@@ -219,6 +223,7 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    tud_task();
     if (LinkSync::consumeTxRestartRequest(gLinkSyncState)) {
       if (!restartI2STxDma()) {
         Error_Handler();
@@ -409,43 +414,6 @@ static void MX_GPIO_Init(void)
 
 /* USER CODE BEGIN 4 */
 extern "C" {
-void setUsbVolumeDb256(int16_t volDb256) {
-  gUsbGainQ15 = VolumeCurve::db256ToQ15(volDb256);
-}
-
-void setUsbMuteState(uint8_t mute) { gUsbMute = (mute != 0U) ? 1U : 0U; }
-
-void rxBufferReset() {
-  rxBuffer.reset();
-  gAudioResampler.requestReset();
-}
-
-void audioSyncOnFbAck(void) { gAudioResampler.onUsbFbAck(); }
-
-void audioSyncOnFbIncomplete(void) { gAudioResampler.onUsbFbIncomplete(); }
-
-void audioSyncOnIsoOutIncomplete(void) {
-  gAudioResampler.onUsbIsoOutIncomplete();
-}
-
-uint8_t audioSyncIsFbPollDisabled(void) {
-  return gAudioResampler.isFeedbackPollDisabled() ? 1U : 0U;
-}
-
-int32_t rxBufferGetAvailableFrames() {
-  return static_cast<int32_t>(rxBuffer.getAvailableFrames());
-}
-void rxBufferWrite(int16_t *data, uint32_t length) {
-  if (gLinkSyncState.streamLockAcquired == 0U) {
-    return;
-  }
-
-  const size_t written = rxBuffer.write(data, length);
-  if (written > 0U) {
-    gAudioResampler.onUsbRxPacket();
-  }
-  g_debug_samples_in += static_cast<uint32_t>(written);
-}
 void HAL_I2S_TxHalfCpltCallback(I2S_HandleTypeDef *hi2s) {
   if (hi2s == &hi2s1) {
     ++g_debug_dma_half_callbacks;

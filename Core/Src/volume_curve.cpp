@@ -7,6 +7,12 @@
 
 #include <cmath>
 
+#if defined(__arm__) && defined(__GNUC__) && !defined(__clang__)
+#define VOL_HOT_FN __attribute__((optimize("O2")))
+#else
+#define VOL_HOT_FN
+#endif
+
 namespace VolumeCurve {
 namespace {
 float clamp01(float v) {
@@ -46,7 +52,7 @@ uint32_t db256ToQ15(int16_t volDb256) {
   return static_cast<uint32_t>(gainQ15);
 }
 
-int16_t scaleAndSaturateQ15(int16_t sample, uint32_t gainQ15) {
+VOL_HOT_FN int16_t scaleAndSaturateQ15(int16_t sample, uint32_t gainQ15) {
   int32_t scaled =
       (static_cast<int32_t>(sample) * static_cast<int32_t>(gainQ15) +
        Q15RoundOffset) >>

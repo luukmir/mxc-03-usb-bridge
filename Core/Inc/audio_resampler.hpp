@@ -18,6 +18,12 @@
 #include <cstddef>
 #include <cstdint>
 
+#if defined(__arm__) && defined(__GNUC__) && !defined(__clang__)
+#define ASRC_CTRL_HOT_FN __attribute__((optimize("O2")))
+#else
+#define ASRC_CTRL_HOT_FN
+#endif
+
 namespace AudioResampler {
 
 /** @brief Operating mode of the USB-to-I2S clock synchronization controller. */
@@ -123,8 +129,9 @@ public:
    * @param numFrames Number of stereo output frames to generate (e.g. 48).
    */
   template <size_t RingSize>
-  void processBlock(AudioRingBuffer<int16_t, RingSize> &rxBuffer,
-                    int16_t *outInterleaved, uint32_t numFrames) {
+  ASRC_CTRL_HOT_FN void
+  processBlock(AudioRingBuffer<int16_t, RingSize> &rxBuffer,
+               int16_t *outInterleaved, uint32_t numFrames) {
     constexpr int32_t TargetFrames{static_cast<int32_t>(RingSize / 4U)};
 
     syncResetIfRequested();
@@ -199,8 +206,9 @@ private:
   static constexpr uint32_t MaxBatchInputFrames{64U};
 
   template <size_t RingSize>
-  void renderBypassBlock(AudioRingBuffer<int16_t, RingSize> &rxBuffer,
-                         int16_t *outInterleaved, uint32_t numFrames) {
+  ASRC_CTRL_HOT_FN void
+  renderBypassBlock(AudioRingBuffer<int16_t, RingSize> &rxBuffer,
+                    int16_t *outInterleaved, uint32_t numFrames) {
     int16_t inBuf[MaxBatchInputFrames * 2U];
     const uint32_t frames =
         (numFrames <= MaxBatchInputFrames) ? numFrames : MaxBatchInputFrames;
@@ -219,8 +227,9 @@ private:
   }
 
   template <size_t RingSize>
-  void renderAsrcBlock(AudioRingBuffer<int16_t, RingSize> &rxBuffer,
-                       int16_t *outInterleaved, uint32_t numFrames) {
+  ASRC_CTRL_HOT_FN void
+  renderAsrcBlock(AudioRingBuffer<int16_t, RingSize> &rxBuffer,
+                  int16_t *outInterleaved, uint32_t numFrames) {
     // Pre-calculate exact input frames consumed in this block so we perform
     // only ONE atomic SPSC read() instead of 48 per-frame calls.
     float simPhase = phase_;
