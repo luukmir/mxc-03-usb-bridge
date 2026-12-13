@@ -5,9 +5,9 @@
  * Designed to be hardware/USB-stack independent so the same module can be
  * reused on both mxc-03-usb-bridge (STM32F411) and mxc-03-dsp (STM32H723).
  *
- * The interpolation kernel is isolated in AudioResampler::Kernel so Stage 1
- * (4-point 3rd-order Hermite) can later be upgraded to Stage 2 (16-tap
- * polyphase windowed-sinc FIR) without touching the PI loop or mode detector.
+ * The interpolation kernel is isolated in AudioResampler::Kernel (Stage 2:
+ * 16-tap Kaiser-windowed polyphase sinc FIR, 64 phases + linear interpolation)
+ * cleanly decoupled from the PI loop and 2-stage Feedback mode detector.
  */
 
 #pragma once
@@ -29,16 +29,18 @@ enum class SyncMode : uint8_t {
 };
 
 /**
- * @brief Isolated interpolation kernel interface.
+ * @brief Isolated interpolation kernel interface (Stage 2: 16-tap polyphase FIR).
  *
- * History buffer is already sized to 16 floats (power of 2) so swapping from
- * 4-point Hermite to a 16-tap polyphase FIR requires editing only Kernel::*.
+ * Uses a 16-tap Kaiser-windowed sinc FIR (beta = 8.5, 64 phases + inter-phase
+ * linear interpolation, 4,160 B Flash). Phase 0 is an exact Kronecker delta
+ * aligned with CenterTapOffset so Bypass -> ASRC is bit-exact and clickless.
  */
 namespace Kernel {
-constexpr size_t TapCount{4U};      ///< 4-point 3rd-order Hermite (Stage 1)
-constexpr size_t HistorySize{16U};  ///< Power of 2 >= TapCount (ready for 16-tap FIR)
+constexpr size_t TapCount{16U};     ///< 16-tap polyphase windowed-sinc FIR (Stage 2)
+constexpr size_t HistorySize{16U};  ///< Power of 2 == TapCount
 constexpr size_t HistoryMask{HistorySize - 1U};
-/// Center tap offset from writeIdx so Bypass and ASRC(mu=0) align bit-for-bit.
+/// Center tap offset from writeIdx (8-sample constant delay) so Bypass and
+/// ASRC(mu=0) align bit-for-bit.
 constexpr size_t CenterTapOffset{(TapCount / 2U) + 1U};
 
 /**
@@ -49,6 +51,15 @@ constexpr size_t CenterTapOffset{(TapCount / 2U) + 1U};
  * @return Interpolated sample in int16 scale (not yet clamped).
  */
 float interpolate(const float (&ring)[HistorySize], size_t writeIdx, float mu);
+/**
+ * @brief Interpolate one stereo frame at fractional offset mu in [0.0f, 1.0f).
+ *
+ * Shares phase lookup and FIR coefficient loads across L/R channels for ~2x
+ * throughput over separate mono calls.
+ */
+void interpolateStereo(const float (&ringL)[HistorySize],
+                       const float (&ringR)[HistorySize], size_t writeIdx,
+                       float mu, float &outL, float &outR);
 } // namespace Kernel
 
 /** @brief Diagnostic snapshot for STM32CubeIDE Live Expressions. */
@@ -196,7 +207,7 @@ private:
     rxBuffer.read(inBuf, frames * 2U);
 
     // Keep the circular history warm so switching to ASRC at phase_=0 is
-    // bit-exact and clickless (constant 2-sample delay for 4-tap Hermite).
+    // bit-exact and clickless (constant 8-sample delay for 16-tap FIR).
     for (uint32_t f = 0U; f < frames; ++f) {
       pushHistoryFrame(inBuf[f * 2U], inBuf[f * 2U + 1U]);
 
@@ -244,8 +255,9 @@ private:
         }
       }
 
-      const float outL = Kernel::interpolate(histL_, histWr_, phase_);
-      const float outR = Kernel::interpolate(histR_, histWr_, phase_);
+      float outL = 0.0f;
+      float outR = 0.0f;
+      Kernel::interpolateStereo(histL_, histR_, histWr_, phase_, outL, outR);
       outInterleaved[f * 2U] = floatToInt16Saturated(outL);
       outInterleaved[f * 2U + 1U] = floatToInt16Saturated(outR);
     }

@@ -59,11 +59,14 @@ TEST_CASE(resampler_feedback_locked_bit_exact_bypass) {
   CHECK(!ctrl.isFeedbackPollDisabled());
   CHECK(gAsrcDbg.asrcActive == 0U);
 
-  CHECK(out[0] == 0);
-  CHECK(out[2] == 0);
-  for (size_t f = 2U; f < BlockFrames; ++f) {
-    CHECK(out[f * 2U] == src[(f - 2U) * 2U]);
-    CHECK(out[f * 2U + 1U] == src[(f - 2U) * 2U + 1U]);
+  constexpr size_t Delay = AudioResampler::Kernel::CenterTapOffset - 1U;
+  for (size_t f = 0U; f < Delay; ++f) {
+    CHECK(out[f * 2U] == 0);
+    CHECK(out[f * 2U + 1U] == 0);
+  }
+  for (size_t f = Delay; f < BlockFrames; ++f) {
+    CHECK(out[f * 2U] == src[(f - Delay) * 2U]);
+    CHECK(out[f * 2U + 1U] == src[(f - Delay) * 2U + 1U]);
   }
 }
 
@@ -214,4 +217,83 @@ TEST_CASE(resampler_tracks_switch_plus_6250ppm_drift_without_overrun) {
   ctrl.requestReset();
   ctrl.processBlock(rb, out.data(), BlockFrames);
   CHECK(ctrl.getMode() == AudioResampler::SyncMode::Detecting);
+}
+
+TEST_CASE(resampler_kernel_16tap_fir_flatness_and_sinad) {
+  float dcRing[AudioResampler::Kernel::HistorySize]{};
+  float impulseRing[AudioResampler::Kernel::HistorySize]{};
+  for (size_t i = 0U; i < AudioResampler::Kernel::HistorySize; ++i) {
+    dcRing[i] = 10000.0f;
+    impulseRing[i] = static_cast<float>(i * 100U + 7U);
+  }
+  const size_t wr = 25U;
+  const float centerVal =
+      impulseRing[(wr - AudioResampler::Kernel::CenterTapOffset) &
+                  AudioResampler::Kernel::HistoryMask];
+  CHECK_NEAR(AudioResampler::Kernel::interpolate(impulseRing, wr, 0.0f),
+             centerVal, 1e-6);
+
+  for (int i = 0; i <= 128; ++i) {
+    const float mu = static_cast<float>(i) / 128.0f;
+    const float y = AudioResampler::Kernel::interpolate(dcRing, wr, mu);
+    CHECK_NEAR(y, 10000.0, 1e-2);
+    float sL = 0.0f;
+    float sR = 0.0f;
+    AudioResampler::Kernel::interpolateStereo(dcRing, impulseRing, wr, mu, sL, sR);
+    CHECK_NEAR(sL, y, 1e-4);
+    CHECK_NEAR(sR, AudioResampler::Kernel::interpolate(impulseRing, wr, mu), 1e-4);
+  }
+
+  constexpr double TwoPi = 6.28318530717958647692;
+  constexpr double Fs = 48000.0;
+  constexpr double Ratio = 1.00625; // +6,250 ppm (Switch drift)
+  constexpr std::array<double, 4> TestFreqs{{1000.0, 5000.0, 10000.0, 15000.0}};
+
+  for (double freqHz : TestFreqs) {
+    float hist[AudioResampler::Kernel::HistorySize]{};
+    size_t histWr = 0U;
+    uint64_t inIdx = 0U;
+
+    auto push = [&]() {
+      const float s = static_cast<float>(
+          std::sin(TwoPi * freqHz * static_cast<double>(inIdx) / Fs));
+      hist[histWr & AudioResampler::Kernel::HistoryMask] = s;
+      ++histWr;
+      ++inIdx;
+    };
+
+    for (int i = 0; i < 32; ++i) {
+      push();
+    }
+
+    double phase = 0.0;
+    double sigPow = 0.0;
+    double errPow = 0.0;
+    double outPow = 0.0;
+
+    for (int i = 0; i < 2048 + 64; ++i) {
+      phase += Ratio;
+      while (phase >= 1.0) {
+        phase -= 1.0;
+        push();
+      }
+      const double y = static_cast<double>(AudioResampler::Kernel::interpolate(
+          hist, histWr, static_cast<float>(phase)));
+      const double tIdeal =
+          static_cast<double>(inIdx - AudioResampler::Kernel::CenterTapOffset) +
+          phase;
+      const double ref = std::sin(TwoPi * freqHz * tIdeal / Fs);
+      if (i >= 64) {
+        sigPow += ref * ref;
+        outPow += y * y;
+        const double diff = y - ref;
+        errPow += diff * diff;
+      }
+    }
+
+    const double gainDb = 10.0 * std::log10(outPow / sigPow);
+    const double sinadDb = 10.0 * std::log10(sigPow / errPow);
+    CHECK_NEAR(gainDb, 0.0, 0.02);
+    CHECK(sinadDb > 80.0);
+  }
 }
