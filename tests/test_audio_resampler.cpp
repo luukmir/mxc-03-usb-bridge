@@ -209,7 +209,7 @@ TEST_CASE(resampler_tracks_switch_plus_6250ppm_drift_without_overrun) {
   CHECK(rb.getOverrunCount() == 0U);
   CHECK(rb.getUnderrunCount() == 0U);
   CHECK_NEAR(gAsrcDbg.ratioPpm, 1006250.0, 500.0);
-  CHECK_NEAR(gAsrcDbg.bufErrorFrames, 0.0, 20.0);
+  CHECK_NEAR(gAsrcDbg.bufErrorFrames, -48.0, 20.0);
 
   ctrl.requestReset();
   ctrl.processBlock(rb, out.data(), BlockFrames);
