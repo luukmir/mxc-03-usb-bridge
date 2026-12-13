@@ -87,7 +87,16 @@ alignas(4) constexpr float FirTable[FirPhases + 1U][TapCount] = {
 };
 } // namespace
 
-float interpolate(const float (&ring)[HistorySize], size_t writeIdx, float mu) {
+// Keep the 16-tap polyphase FIR hot path fast even under Debug (-O0) builds so
+// 96 MHz F411 never exceeds its 1 ms I2S DMA budget during ASRC playback.
+#if defined(__GNUC__) && !defined(__clang__)
+#define ASRC_HOT_FN __attribute__((optimize("O2")))
+#else
+#define ASRC_HOT_FN
+#endif
+
+ASRC_HOT_FN float interpolate(const float (&ring)[HistorySize], size_t writeIdx,
+                              float mu) {
   if (mu <= 0.0f) {
     return ring[(writeIdx - CenterTapOffset) & HistoryMask];
   }
@@ -105,15 +114,88 @@ float interpolate(const float (&ring)[HistorySize], size_t writeIdx, float mu) {
   const float *c0 = FirTable[phaseIdx];
   const float *c1 = FirTable[phaseIdx + 1U];
   const size_t base = (writeIdx - TapCount) & HistoryMask;
+  const size_t firstLen = HistorySize - base;
 
   float acc0 = 0.0f;
   float acc1 = 0.0f;
-  for (size_t k = 0U; k < TapCount; ++k) {
-    const float sample = ring[(base + k) & HistoryMask];
+  const float *src = &ring[base];
+  size_t k = 0U;
+  for (; k < firstLen; ++k) {
+    const float sample = *src++;
+    acc0 += sample * c0[k];
+    acc1 += sample * c1[k];
+  }
+  src = ring;
+  for (; k < TapCount; ++k) {
+    const float sample = *src++;
     acc0 += sample * c0[k];
     acc1 += sample * c1[k];
   }
   return acc0 + frac * (acc1 - acc0);
+}
+
+ASRC_HOT_FN void interpolateStereo(const float (&ringL)[HistorySize],
+                                   const float (&ringR)[HistorySize],
+                                   size_t writeIdx, float mu, float &outL,
+                                   float &outR) {
+  if (mu <= 0.0f) {
+    const size_t idx = (writeIdx - CenterTapOffset) & HistoryMask;
+    outL = ringL[idx];
+    outR = ringR[idx];
+    return;
+  }
+  if (mu >= 1.0f) {
+    const size_t idx = (writeIdx - CenterTapOffset + 1U) & HistoryMask;
+    outL = ringL[idx];
+    outR = ringR[idx];
+    return;
+  }
+
+  const float pos = mu * static_cast<float>(FirPhases);
+  size_t phaseIdx = static_cast<size_t>(pos);
+  if (phaseIdx >= FirPhases) {
+    phaseIdx = FirPhases - 1U;
+  }
+  const float frac = pos - static_cast<float>(phaseIdx);
+
+  const float *c0 = FirTable[phaseIdx];
+  const float *c1 = FirTable[phaseIdx + 1U];
+  const size_t base = (writeIdx - TapCount) & HistoryMask;
+  const size_t firstLen = HistorySize - base;
+
+  float accL0 = 0.0f;
+  float accL1 = 0.0f;
+  float accR0 = 0.0f;
+  float accR1 = 0.0f;
+
+  const float *srcL = &ringL[base];
+  const float *srcR = &ringR[base];
+  size_t k = 0U;
+  for (; k < firstLen; ++k) {
+    const float w0 = c0[k];
+    const float w1 = c1[k];
+    const float l = *srcL++;
+    const float r = *srcR++;
+    accL0 += l * w0;
+    accL1 += l * w1;
+    accR0 += r * w0;
+    accR1 += r * w1;
+  }
+  srcL = ringL;
+  srcR = ringR;
+  for (; k < TapCount; ++k) {
+    const float w0 = c0[k];
+    const float w1 = c1[k];
+    const float l = *srcL++;
+    const float r = *srcR++;
+    accL0 += l * w0;
+    accL1 += l * w1;
+    accR0 += r * w0;
+    accR1 += r * w1;
+  }
+
+  outL = accL0 + frac * (accL1 - accL0);
+  outR = accR0 + frac * (accR1 - accR0);
 }
 } // namespace Kernel
 

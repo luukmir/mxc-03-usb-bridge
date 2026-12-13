@@ -51,6 +51,15 @@ constexpr size_t CenterTapOffset{(TapCount / 2U) + 1U};
  * @return Interpolated sample in int16 scale (not yet clamped).
  */
 float interpolate(const float (&ring)[HistorySize], size_t writeIdx, float mu);
+/**
+ * @brief Interpolate one stereo frame at fractional offset mu in [0.0f, 1.0f).
+ *
+ * Shares phase lookup and FIR coefficient loads across L/R channels for ~2x
+ * throughput over separate mono calls.
+ */
+void interpolateStereo(const float (&ringL)[HistorySize],
+                       const float (&ringR)[HistorySize], size_t writeIdx,
+                       float mu, float &outL, float &outR);
 } // namespace Kernel
 
 /** @brief Diagnostic snapshot for STM32CubeIDE Live Expressions. */
@@ -246,8 +255,9 @@ private:
         }
       }
 
-      const float outL = Kernel::interpolate(histL_, histWr_, phase_);
-      const float outR = Kernel::interpolate(histR_, histWr_, phase_);
+      float outL = 0.0f;
+      float outR = 0.0f;
+      Kernel::interpolateStereo(histL_, histR_, histWr_, phase_, outL, outR);
       outInterleaved[f * 2U] = floatToInt16Saturated(outL);
       outInterleaved[f * 2U + 1U] = floatToInt16Saturated(outR);
     }
