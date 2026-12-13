@@ -39,14 +39,11 @@ DEFS := \
 
 INCLUDES := \
 	-ICore/Inc \
-	-IUSB_DEVICE/App \
-	-IUSB_DEVICE/Target \
 	-isystem Drivers/STM32F4xx_HAL_Driver/Inc \
 	-isystem Drivers/STM32F4xx_HAL_Driver/Inc/Legacy \
 	-isystem Drivers/CMSIS/Device/ST/STM32F4xx/Include \
 	-isystem Drivers/CMSIS/Include \
-	-isystem Middlewares/ST/STM32_USB_Device_Library/Core/Inc \
-	-isystem Middlewares/ST/STM32_USB_Device_Library/Class/AUDIO/Inc
+	-isystem Middlewares/Third_Party/tinyusb/src
 
 COMMON_FLAGS := $(MCU_FLAGS) $(OPT_FLAGS) $(DEFS) $(INCLUDES) \
 	-ffunction-sections -fdata-sections --specs=nano.specs
@@ -57,12 +54,15 @@ CORE_C_SRCS   := $(sort $(wildcard Core/Src/*.c))
 ASM_SRCS      := Core/Startup/startup_stm32f411ceux.s
 
 HAL_C_SRCS    := $(sort $(wildcard Drivers/STM32F4xx_HAL_Driver/Src/*.c))
-USBD_APP_SRCS := $(sort $(wildcard USB_DEVICE/App/*.c USB_DEVICE/Target/*.c))
-USBD_MW_SRCS  := $(sort $(wildcard \
-	Middlewares/ST/STM32_USB_Device_Library/Core/Src/*.c \
-	Middlewares/ST/STM32_USB_Device_Library/Class/AUDIO/Src/*.c))
+TUSB_C_SRCS   := \
+	Middlewares/Third_Party/tinyusb/src/tusb.c \
+	Middlewares/Third_Party/tinyusb/src/common/tusb_fifo.c \
+	Middlewares/Third_Party/tinyusb/src/device/usbd.c \
+	Middlewares/Third_Party/tinyusb/src/class/audio/audio_device.c \
+	Middlewares/Third_Party/tinyusb/src/portable/synopsys/dwc2/dcd_dwc2.c \
+	Middlewares/Third_Party/tinyusb/src/portable/synopsys/dwc2/dwc2_common.c
 
-THIRD_PARTY_C_SRCS := $(HAL_C_SRCS) $(USBD_APP_SRCS) $(USBD_MW_SRCS)
+THIRD_PARTY_C_SRCS := $(HAL_C_SRCS) $(TUSB_C_SRCS)
 
 OBJS := \
 	$(patsubst %.cpp,$(BUILD_DIR)/%.o,$(CORE_CPP_SRCS)) \
@@ -72,7 +72,7 @@ OBJS := \
 
 DEPS := $(OBJS:.o=.d)
 
-# Strict warnings on user C++ sources; standard warnings on HAL / ST USB middleware
+# Strict warnings on user C++ sources; standard warnings on HAL / TinyUSB
 CORE_CXXFLAGS := $(COMMON_FLAGS) -std=gnu++14 -fno-exceptions -fno-rtti \
 	-fno-use-cxa-atexit -Wall -Wextra -Werror -Wno-missing-field-initializers
 CORE_CFLAGS   := $(COMMON_FLAGS) -std=gnu11 -Wall
