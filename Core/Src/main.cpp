@@ -56,7 +56,11 @@ volatile uint32_t g_debug_dma_full_callbacks = 0;
 
 /* Private macro -------------------------------------------------------------*/
 /* USER CODE BEGIN PM */
-
+#if defined(__arm__) && defined(__GNUC__) && !defined(__clang__)
+#define AUDIO_ISR_HOT_FN __attribute__((optimize("O2")))
+#else
+#define AUDIO_ISR_HOT_FN
+#endif
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
@@ -112,7 +116,7 @@ static void renderDummyAudioBlock(uint32_t start, uint32_t end) {
   LinkSync::fillDummyPattern(txBuffer.data(), start, end);
 }
 
-static void renderUsbAudioBlock(uint32_t start, uint32_t end) {
+AUDIO_ISR_HOT_FN static void renderUsbAudioBlock(uint32_t start, uint32_t end) {
   static std::array<int16_t, AudioConfig::HalfDMABufferSize> tempBuf;
 
   const uint32_t numSamples{end - start};
@@ -130,7 +134,7 @@ static void renderUsbAudioBlock(uint32_t start, uint32_t end) {
   }
 }
 
-static void handleAudioBlock(uint32_t start, uint32_t end) {
+AUDIO_ISR_HOT_FN static void handleAudioBlock(uint32_t start, uint32_t end) {
   const bool h723ReadyNow = HAL_GPIO_ReadPin(H723_READY_IN_GPIO_Port,
                                              H723_READY_IN_Pin) == GPIO_PIN_SET;
 

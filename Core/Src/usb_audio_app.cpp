@@ -14,6 +14,12 @@
 #include <atomic>
 #include <cstring>
 
+#if defined(__arm__) && defined(__GNUC__) && !defined(__clang__)
+#define USB_HOT_FN __attribute__((optimize("O2")))
+#else
+#define USB_HOT_FN
+#endif
+
 UsbAudio::DebugState gUsbAudioDbg{};
 
 namespace {
@@ -112,6 +118,12 @@ void syncDebugMirror() {
   gUsbAudioDbg.currentSampleRate = currentSampleRate;
 }
 
+void resetFeatureState() {
+  spkFeature = FeatureUnitState{};
+  updateFeatureGains();
+  syncDebugMirror();
+}
+
 void recordUnsupported(uint8_t entityOrEp, uint8_t ctrlSel, uint8_t bRequest) {
   ++gUsbAudioDbg.ctrlUnsupportedCnt;
   gUsbAudioDbg.lastUnsupportedEntity = entityOrEp;
@@ -178,7 +190,7 @@ uint32_t clampFeedbackQ16(int32_t fbQ16) {
   return static_cast<uint32_t>(fbQ16);
 }
 
-void updateFeedbackOnRxPacket() {
+USB_HOT_FN void updateFeedbackOnRxPacket() {
   // 1. Hardware I2S1 LRCLK rate measurement via TIM3 over 32 USB RX frames.
   const uint16_t currentTim3Cnt = static_cast<uint16_t>(TIM3->CNT);
   if (!fbState.tim3Initialized) {
@@ -250,8 +262,9 @@ void updateFeedbackOnRxPacket() {
 bool handleFeatureUnitGet(uint8_t rhport,
                           tusb_control_request_t const *pRequest,
                           FeatureUnitState &fu) {
-  const uint8_t channelNum = TU_U16_LOW(pRequest->wValue);
+  const uint8_t rawChannel = TU_U16_LOW(pRequest->wValue);
   const uint8_t ctrlSel = TU_U16_HIGH(pRequest->wValue);
+  const uint8_t channelNum = (rawChannel == 0xFFU) ? 0U : rawChannel;
 
   if (channelNum >= ChannelCountWithMaster) {
     return false;
@@ -303,8 +316,9 @@ bool handleFeatureUnitGet(uint8_t rhport,
 
 bool handleFeatureUnitSet(tusb_control_request_t const *pRequest,
                           uint8_t const *pBuff, FeatureUnitState &fu) {
-  const uint8_t channelNum = TU_U16_LOW(pRequest->wValue);
+  const uint8_t rawChannel = TU_U16_LOW(pRequest->wValue);
   const uint8_t ctrlSel = TU_U16_HIGH(pRequest->wValue);
+  const uint8_t channelNum = (rawChannel == 0xFFU) ? 0U : rawChannel;
 
   if (channelNum >= ChannelCountWithMaster ||
       pRequest->bRequest != AUDIO10_CS_REQ_SET_CUR) {
@@ -317,6 +331,10 @@ bool handleFeatureUnitSet(tusb_control_request_t const *pRequest,
       return false;
     }
     fu.mute[channelNum] = (pBuff[0] != 0U) ? 1U : 0U;
+    if (rawChannel == 0xFFU) {
+      fu.mute[1] = 0U;
+      fu.mute[2] = 0U;
+    }
     updateFeatureGains();
     syncDebugMirror();
     return true;
@@ -327,6 +345,10 @@ bool handleFeatureUnitSet(tusb_control_request_t const *pRequest,
     }
     fu.volumeDb256[channelNum] =
         clampVolumeDb256(static_cast<int16_t>(tu_unaligned_read16(pBuff)));
+    if (rawChannel == 0xFFU) {
+      fu.volumeDb256[1] = 0;
+      fu.volumeDb256[2] = 0;
+    }
     updateFeatureGains();
     syncDebugMirror();
     return true;
@@ -364,7 +386,8 @@ void resetRxPath() {
   usbResampler.requestReset();
 }
 
-void processSpeakerBlock(int16_t *outInterleaved, uint32_t numFrames) {
+USB_HOT_FN void processSpeakerBlock(int16_t *outInterleaved,
+                                    uint32_t numFrames) {
   if (!spkStreaming.load(std::memory_order_acquire)) {
     std::memset(outInterleaved, 0,
                 static_cast<size_t>(numFrames) * 2U * sizeof(int16_t));
@@ -380,6 +403,7 @@ void processSpeakerBlock(int16_t *outInterleaved, uint32_t numFrames) {
 extern "C" {
 
 void tud_mount_cb(void) {
+  resetFeatureState();
   gUsbAudioDbg.mounted = 1U;
   gUsbAudioDbg.suspended = 0U;
   ++gUsbAudioDbg.mountCnt;
@@ -387,6 +411,7 @@ void tud_mount_cb(void) {
 
 void tud_umount_cb(void) {
   stopSpeakerStream();
+  resetFeatureState();
   gUsbAudioDbg.mounted = 0U;
   ++gUsbAudioDbg.umountCnt;
 }
@@ -535,9 +560,17 @@ bool tud_audio_fb_done_isr(uint8_t func_id, bool success) {
   return !usbResampler.isFeedbackPollDisabled();
 }
 
-bool tud_audio_rx_done_isr(uint8_t rhport, uint16_t n_bytes_received,
-                           uint8_t func_id, uint8_t ep_out,
-                           uint8_t cur_alt_setting) {
+void dcd_dwc2_iso_out_incomplete_cb(uint8_t rhport, uint8_t epnum) {
+  (void)rhport;
+  if (epnum == (EPNUM_AUDIO_OUT & 0x0FU) &&
+      spkStreaming.load(std::memory_order_acquire)) {
+    usbResampler.onUsbIsoOutIncomplete();
+  }
+}
+
+USB_HOT_FN bool tud_audio_rx_done_isr(uint8_t rhport, uint16_t n_bytes_received,
+                                      uint8_t func_id, uint8_t ep_out,
+                                      uint8_t cur_alt_setting) {
   (void)rhport;
   (void)func_id;
   (void)ep_out;

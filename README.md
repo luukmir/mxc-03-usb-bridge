@@ -36,7 +36,7 @@ flowchart LR
     Host["USB ホスト<br/>(iPhone / iPad / Mac / Windows / Console)"]
 
     subgraph F411["USB-I2S_Bridge (STM32F411CE @ 96 MHz)"]
-        USB["USB_OTG_FS (TinyUSB / UAC 1.0 Async)<br/>EP 0x01 OUT: 48kHz 16bit Stereo<br/>EP 0x81 IN: 10.14 Feedback (1ms)<br/>Feature Unit: Mute / Volume (Master + L/R)"]
+        USB["USB_OTG_FS (TinyUSB / UAC 1.0 Async)<br/>EP 0x01 OUT: 48kHz 16bit Stereo<br/>EP 0x81 IN: 10.14 Feedback (1ms)<br/>Feature Unit: Mute / Volume (Master)"]
         TIM3["TIM3 (Ext Clock 1)<br/>LRCLK 48kHz エッジ計測<br/>32 フレームごとに IIR 算出"]
         RB["AudioRingBuffer<br/>(Lock-Free, 2048 samples = 1024 frames)<br/>半分(512 frames)で読み出し開始"]
         ASRC["AudioResampler (自動判別 + ASRC)<br/>FB対応: ビットパーフェクト・バイパス<br/>FB非対応: 16-tap ポリフェーズ FIR + PI制御 (±1.5%)"]
@@ -64,7 +64,7 @@ flowchart LR
 | **システムクロック** | **96 MHz**（HSE 25 MHz → PLL: M=25, N=192, P=2, Q=4 → USB 48 MHz） |
 | **USB スタック / 規格** | **TinyUSB v0.21.0（DWC2）** / UAC 1.0 Asynchronous（48 kHz / 16-bit / Stereo、Full-Speed、`Product: "MXC-03 Sub"`、STM32 96-bit 固有 UID シリアル） |
 | **USB Feedback 仕様** | EP `0x81` ISO IN（3 byte, 10.14 固定小数点, `bInterval = 1`, `bRefresh = 0` = 1 ms）<br/>- 計測窓: 32 RX フレーム (32 ms) ごとに `TIM3->CNT` 差分から IIR 算出（異常値ガード `1408..1664`、出力 `[47kHz, 49kHz]` クランプ）<br/>- バッファ残量トリム: 目標 `512 frames` からの偏差補正（リングバッファ `isReady` 時のみ有効） |
-| **USB 音量・ミュート** | Feature Unit によるホスト音量・ミュート制御に対応（Master + L/R 独立制御）<br/>- 範囲: `-80 dB .. +6 dB`（`0.5 dB` ステップ、1/256 dB 表現）<br/>- ガンマ `0.65` のカーブ補正で聴感上の操作性を改善し、Q15 固定小数点乗算＋int16 飽和演算で適用 |
+| **USB 音量・ミュート** | Feature Unit によるホスト音量・ミュート制御に対応（Master 制御 + `0xFF` 一括指定互換）<br/>- 範囲: `-80 dB .. +6 dB`（`0.5 dB` ステップ、1/256 dB 表現）<br/>- ガンマ `0.65` のカーブ補正で聴感上の操作性を改善し、Q15 固定小数点乗算＋int16 飽和演算で適用 |
 | **I2S 出力** | `SPI1 / I2S1`: **Slave TX**, Philips Standard, **16-bit Extended**（32-bit フレーム中 16-bit データ）, 48 kHz<br/>- `DMA2_Stream2` Circular モード（ダブルバッファ: 48 frames × 2 = 1 ms 周期割込） |
 | **リングバッファ** | `AudioRingBuffer<int16_t, 2048>`（`std::atomic` ロックフリー、1024 ステレオフレーム ≒ 21.3 ms）<br/>- 半分（512 フレーム ≒ 10.7 ms）到達で `isReady_ = true`、アンダーラン時は無音補完＆再プリバッファ |
 | **ソフトウェア ASRC & 自動判別** | `AudioResampler::Controller`（`audio_resampler.hpp/.cpp`、HAL/USB スタック非依存）<br/>- 2 段階自動判別: `Detecting (0)` → `FeedbackLocked (1)`（`fbAck >= 4`、バイパス）／`AsrcNoFbPoll (2)`（200 pkt 無応答）／`AsrcFbIgnored (3)`（`|err| > 224` かつ 100 ms 窓で非収束が 400 ms 継続）<br/>- 補間カーネル: `AudioResampler::Kernel` 分離設計（**Stage 2: 16-tap ポリフェーズ Windowed-Sinc FIR [Kaiser 窓 β=8.5, 64 相＋線形補間, 4,160 B Flash]**、phase 0 クロネッカーデルタでクリックレス遷移）<br/>- PI 制御: 臨界減衰（`Kp = 1.3e-4`, `Ki = 2.0e-7 / ms`）、追従範囲 `±1.5%`（`[0.985, 1.015]`） |

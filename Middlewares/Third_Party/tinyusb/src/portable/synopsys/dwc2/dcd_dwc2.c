@@ -43,6 +43,10 @@
 #include "device/usbd_pvt.h"
 #include "dwc2_common.h"
 
+#if defined(__arm__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize("O2")
+#endif
+
 //--------------------------------------------------------------------+
 // MACRO TYPEDEF CONSTANT ENUM
 //--------------------------------------------------------------------+
@@ -807,7 +811,8 @@ static void handle_bus_reset(uint8_t rhport) {
   xfer_status[0][TUSB_DIR_OUT].max_size = CFG_TUD_ENDPOINT0_SIZE;
   xfer_status[0][TUSB_DIR_IN].max_size = CFG_TUD_ENDPOINT0_SIZE;
 
-  uint32_t gintmsk = GINTMSK_OTGINT | GINTMSK_IEPINT | GINTMSK_IISOIXFRM;
+  uint32_t gintmsk =
+      GINTMSK_OTGINT | GINTMSK_IEPINT | GINTMSK_IISOIXFRM | GINTMSK_PXFRM_IISOOXFRM;
   if(dma_device_enabled(dwc2)) {
     gintmsk |= GINTMSK_OEPINT;
     dma_setup_prepare(rhport);
@@ -1173,6 +1178,40 @@ static void handle_incomplete_iso_in(uint8_t rhport) {
   }
 }
 
+TU_ATTR_WEAK void dcd_dwc2_iso_out_incomplete_cb(uint8_t rhport, uint8_t epnum) {
+  (void) rhport;
+  (void) epnum;
+}
+
+static void handle_incomplete_iso_out(uint8_t rhport) {
+  dwc2_regs_t      *dwc2    = DWC2_REG(rhport);
+  const dwc2_dsts_t dsts    = {.value = dwc2->dsts};
+  const uint32_t    odd_now = dsts.frame_number & 1u;
+
+  const uint8_t ep_count = dwc2_ep_count(dwc2);
+  for (uint8_t epnum = 1; epnum < ep_count; epnum++) {
+    dwc2_dep_t   *epout  = &dwc2->epout[epnum];
+    dwc2_depctl_t depctl = {.value = epout->doepctl};
+    if (depctl.enable && depctl.type == DEPCTL_EPTYPE_ISOCHRONOUS && depctl.dpid_iso_odd == odd_now) {
+      xfer_ctl_t     *xfer    = XFER_CTL_BASE(epnum, TUSB_DIR_OUT);
+      dwc2_ep_tsize_t deptsiz = {.value = 0};
+      deptsiz.xfer_size       = xfer->total_len;
+      deptsiz.packet_count    = tu_div_ceil(xfer->total_len, xfer->max_size);
+      epout->tsiz             = deptsiz.value;
+
+      depctl.clear_nak = 1;
+      depctl.enable    = 1;
+      if (odd_now) {
+        depctl.set_data0_iso_even = 1;
+      } else {
+        depctl.set_data1_iso_odd = 1;
+      }
+      epout->doepctl = depctl.value;
+      dcd_dwc2_iso_out_incomplete_cb(rhport, epnum);
+    }
+  }
+}
+
 /* Interrupt Hierarchy
                  DIEPINT  DIEPINT
                     \       /
@@ -1280,6 +1319,12 @@ void dcd_int_handler(uint8_t rhport) {
   if (gintsts & GINTSTS_IISOIXFR) {
     dwc2->gintsts = GINTSTS_IISOIXFR;
     handle_incomplete_iso_in(rhport);
+  }
+
+  // Incomplete isochronous OUT transfer interrupt handling.
+  if (gintsts & GINTSTS_PXFR_INCOMPISOOUT) {
+    dwc2->gintsts = GINTSTS_PXFR_INCOMPISOOUT;
+    handle_incomplete_iso_out(rhport);
   }
 }
 

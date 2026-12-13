@@ -28,6 +28,10 @@
 #include "osal/osal.h"
 #include "tusb_fifo.h"
 
+#if defined(__arm__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize("O2")
+#endif
+
 #define TU_FIFO_DBG 0
 
 

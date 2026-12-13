@@ -10,6 +10,12 @@
 #include <cstdint>
 #include <cstring>
 
+#if defined(__arm__) && defined(__GNUC__) && !defined(__clang__)
+#define RINGBUF_HOT_FN __attribute__((optimize("O2")))
+#else
+#define RINGBUF_HOT_FN
+#endif
+
 /**
  * @brief Single-producer/single-consumer ring buffer for audio blocks.
  * @tparam T Sample type.
@@ -30,7 +36,7 @@ public:
    * @param length Number of samples to write.
    * @return Number of samples actually written (even-aligned on partial write).
    */
-  size_t write(const T *input, size_t length) {
+  RINGBUF_HOT_FN size_t write(const T *input, size_t length) {
     if (input == nullptr || length == 0U) {
       return 0U;
     }
@@ -68,7 +74,7 @@ public:
    * @param length Number of samples to read.
    * @note Outputs zeros while the buffer is not ready or underflowed.
    */
-  void read(T *output, size_t length) {
+  RINGBUF_HOT_FN void read(T *output, size_t length) {
     if (output == nullptr || length == 0U) {
       return;
     }
